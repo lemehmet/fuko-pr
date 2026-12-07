@@ -285,10 +285,10 @@ _OBJECT_FORMATS = {40: "sha1", 64: "sha256"}
 _HEX = re.compile(r"[0-9a-f]+", re.IGNORECASE)
 
 
-def _object_format_args(head_sha: str) -> list[str]:
-    """``git init`` arguments selecting the object format ``head_sha`` belongs to."""
+def _init_env(head_sha: str, env: dict[str, str]) -> dict[str, str]:
+    """``env`` with ``GIT_DEFAULT_HASH`` set to the object format ``head_sha`` belongs to."""
     name = _OBJECT_FORMATS.get(len(head_sha)) if _HEX.fullmatch(head_sha) else None
-    return [f"--object-format={name}"] if name else []
+    return {**env, "GIT_DEFAULT_HASH": name} if name else env
 
 
 def checkout_pr_head(
@@ -322,8 +322,12 @@ def checkout_pr_head(
     ``head_sha`` gives away: 64 hex digits is SHA-256, 40 is SHA-1. Fetching
     into a repository of the other format fails ("mismatched algorithms"), and
     a plain ``git init`` takes its format from the runner's git configuration
-    (``init.defaultObjectFormat``, ``GIT_DEFAULT_HASH``), so both are named
-    explicitly. Only an id that is not a full one leaves git's default in place.
+    (``init.defaultObjectFormat``, or a ``GIT_DEFAULT_HASH`` already in the
+    environment). The init step therefore sets ``GIT_DEFAULT_HASH`` itself,
+    which overrides the configured default. It is the variable and not
+    ``--object-format`` because a git older than 2.29 rejects that option but
+    ignores the variable, and such a git only creates SHA-1 repositories
+    anyway. An id that is not a full one leaves the environment as it was.
 
     A checkout that fails part-way removes the directory it created, so a
     failing PR does not leave a half-populated tree behind; a caller-supplied
@@ -359,7 +363,7 @@ def checkout_pr_head(
         f"pull/{number}/head",
     ]
     steps: list[tuple[list[str], dict[str, str]]] = [
-        (["git", "init", "--quiet", *_object_format_args(head_sha), str(dest)], base_env),
+        (["git", "init", "--quiet", str(dest)], _init_env(head_sha, base_env)),
         (["git", "-C", str(dest), "remote", "add", "origin", url], base_env),
         (fetch, fetch_env),
         (["git", "-C", str(dest), "checkout", "--quiet", head_sha], base_env),

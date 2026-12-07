@@ -2674,12 +2674,12 @@ def test_tool_denial_survives_a_home_that_yields_no_path_rules(capsys):
 @pytest.mark.parametrize(
     ("head_sha", "expected"),
     [
-        ("a" * 64, ["--object-format=sha256"]),
-        ("A" * 64, ["--object-format=sha256"]),
-        ("a" * 40, ["--object-format=sha1"]),
-        ("beef", []),
-        ("g" * 64, []),
-        ("g" * 40, []),
+        ("a" * 64, "sha256"),
+        ("A" * 64, "sha256"),
+        ("a" * 40, "sha1"),
+        ("beef", "ambient"),
+        ("g" * 64, "ambient"),
+        ("g" * 40, "ambient"),
     ],
 )
 def test_checkout_pr_head_inits_with_the_heads_object_format(
@@ -2688,15 +2688,16 @@ def test_checkout_pr_head_inits_with_the_heads_object_format(
     calls = []
 
     def fake_run(cmd, **kwargs):
-        calls.append(cmd)
+        calls.append((cmd, kwargs["env"]))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    monkeypatch.setenv("GIT_DEFAULT_HASH", "ambient")
     monkeypatch.setattr(checkout_mod.subprocess, "run", fake_run)
     checkout_pr_head("o/r", 7, head_sha, token="t", workdir=str(tmp_path / "co"))
-    init = calls[0]
+    init, init_env = calls[0]
     assert init[:2] == ["git", "init"]
-    assert [arg for arg in init if arg.startswith("--object-format")] == expected
-    assert not any("--object-format" in arg for cmd in calls[1:] for arg in cmd)
+    assert init_env["GIT_DEFAULT_HASH"] == expected
+    assert not any("--object-format" in arg for cmd, _ in calls for arg in cmd)
 
 
 def _git(*args, cwd=None):
@@ -2739,6 +2740,9 @@ def test_checkout_pr_head_fetches_from_a_real_remote(
     _git("clone", "--quiet", "--mirror", str(work), str(remote))
 
     monkeypatch.setenv("GIT_DEFAULT_HASH", runner_default)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "init.defaultObjectFormat")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", runner_default)
     dest = checkout_pr_head(
         "o/r",
         7,
