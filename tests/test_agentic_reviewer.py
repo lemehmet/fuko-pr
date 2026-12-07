@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -2668,3 +2669,88 @@ def test_tool_denial_survives_a_home_that_yields_no_path_rules(capsys):
     assert "Bash" in deny
     assert not any(rule.startswith("Read(//C:") for rule in deny)
     assert "credential denylist NOT applied" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("head_sha", "expected"),
+    [
+        ("a" * 64, "sha256"),
+        ("A" * 64, "sha256"),
+        ("a" * 40, "sha1"),
+        ("beef", "ambient"),
+        ("g" * 64, "ambient"),
+        ("g" * 40, "ambient"),
+    ],
+)
+def test_checkout_pr_head_inits_with_the_heads_object_format(
+    monkeypatch, tmp_path, head_sha, expected
+):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs["env"]))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setenv("GIT_DEFAULT_HASH", "ambient")
+    monkeypatch.setattr(checkout_mod.subprocess, "run", fake_run)
+    checkout_pr_head("o/r", 7, head_sha, token="t", workdir=str(tmp_path / "co"))
+    init, init_env = calls[0]
+    assert init[:2] == ["git", "init"]
+    assert init_env["GIT_DEFAULT_HASH"] == expected
+    assert not any("--object-format" in arg for cmd, _ in calls for arg in cmd)
+
+
+def _git(*args, cwd=None):
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize(
+    ("object_format", "oid_length", "runner_default"),
+    [("sha256", 64, "sha1"), ("sha1", 40, "sha256")],
+)
+def test_checkout_pr_head_fetches_from_a_real_remote(
+    monkeypatch, tmp_path, object_format, oid_length, runner_default
+):
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    work = tmp_path / "work"
+    try:
+        _git("init", "--quiet", f"--object-format={object_format}", str(work))
+    except subprocess.CalledProcessError:
+        pytest.skip(f"this git cannot create {object_format} repositories")
+    (work / "README.md").write_text("hello\n")
+    _git("add", "README.md", cwd=work)
+    _git("commit", "--quiet", "-m", "one", cwd=work)
+    head = _git("rev-parse", "HEAD", cwd=work)
+    assert len(head) == oid_length
+    _git("update-ref", "refs/pull/7/head", head, cwd=work)
+    remote = tmp_path / "srv" / "o" / "r.git"
+    remote.parent.mkdir(parents=True)
+    _git("clone", "--quiet", "--mirror", str(work), str(remote))
+
+    monkeypatch.setenv("GIT_DEFAULT_HASH", runner_default)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "init.defaultObjectFormat")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", runner_default)
+    dest = checkout_pr_head(
+        "o/r",
+        7,
+        head,
+        token="",
+        server_url=(tmp_path / "srv").as_uri(),
+        workdir=str(tmp_path / "co"),
+    )
+
+    assert (dest / "README.md").read_text() == "hello\n"
+    assert _git("rev-parse", "HEAD", cwd=dest) == head

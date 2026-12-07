@@ -1288,3 +1288,11 @@ def test_failure_on_the_current_head_still_escalates():
     rows = fuko_states(HEAD, [_receipt_comment(state="failed", head_sha=HEAD)])
     assert rows[0]["state"] == "unavailable"
     assert escalation_needed(rows) is True
+
+
+@pytest.mark.parametrize("length", [7, 40, 64])
+def test_range_heads_reads_sha1_and_sha256_ids(length):
+    from sidecar.status import _range_heads
+
+    head = ("c0ffee12" * 8)[:length]
+    assert _range_heads(f"Reviewing files between `abc1234` and `{head}`.") == [head]

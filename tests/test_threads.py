@@ -70,6 +70,7 @@ def test_decline_stances_kept(body):
         "Good spot — the output is correct now after I normalized the casing in 7e1f0a2.",
         "Not going to lie — good catch; fixed the flaky import ordering in abc1234 now.",
         "Keeping the tests green here — fixed the broken import path in def5678 as well.",
+        f"Not addressing this — already in place since {'ab12' * 16}.",
     ],
 )
 def test_non_declines_dropped(body):
