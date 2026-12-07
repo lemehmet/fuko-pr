@@ -2672,11 +2672,18 @@ def test_tool_denial_survives_a_home_that_yields_no_path_rules(capsys):
 
 
 @pytest.mark.parametrize(
-    ("head_sha", "sha256"),
-    [("a" * 64, True), ("A" * 64, True), ("a" * 40, False), ("beef", False), ("g" * 64, False)],
+    ("head_sha", "expected"),
+    [
+        ("a" * 64, ["--object-format=sha256"]),
+        ("A" * 64, ["--object-format=sha256"]),
+        ("a" * 40, ["--object-format=sha1"]),
+        ("beef", []),
+        ("g" * 64, []),
+        ("g" * 40, []),
+    ],
 )
 def test_checkout_pr_head_inits_with_the_heads_object_format(
-    monkeypatch, tmp_path, head_sha, sha256
+    monkeypatch, tmp_path, head_sha, expected
 ):
     calls = []
 
@@ -2688,7 +2695,7 @@ def test_checkout_pr_head_inits_with_the_heads_object_format(
     checkout_pr_head("o/r", 7, head_sha, token="t", workdir=str(tmp_path / "co"))
     init = calls[0]
     assert init[:2] == ["git", "init"]
-    assert ("--object-format=sha256" in init) is sha256
+    assert [arg for arg in init if arg.startswith("--object-format")] == expected
     assert not any("--object-format" in arg for cmd in calls[1:] for arg in cmd)
 
 
@@ -2707,8 +2714,13 @@ def _git(*args, cwd=None):
     ).stdout.strip()
 
 
-@pytest.mark.parametrize(("object_format", "oid_length"), [("sha256", 64), ("sha1", 40)])
-def test_checkout_pr_head_fetches_from_a_real_remote(tmp_path, object_format, oid_length):
+@pytest.mark.parametrize(
+    ("object_format", "oid_length", "runner_default"),
+    [("sha256", 64, "sha1"), ("sha1", 40, "sha256")],
+)
+def test_checkout_pr_head_fetches_from_a_real_remote(
+    monkeypatch, tmp_path, object_format, oid_length, runner_default
+):
     if shutil.which("git") is None:
         pytest.skip("git is not installed")
     work = tmp_path / "work"
@@ -2726,6 +2738,7 @@ def test_checkout_pr_head_fetches_from_a_real_remote(tmp_path, object_format, oi
     remote.parent.mkdir(parents=True)
     _git("clone", "--quiet", "--mirror", str(work), str(remote))
 
+    monkeypatch.setenv("GIT_DEFAULT_HASH", runner_default)
     dest = checkout_pr_head(
         "o/r",
         7,

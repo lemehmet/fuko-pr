@@ -281,12 +281,14 @@ def strip_agent_config(root: Path) -> list[str]:
     return removed
 
 
-_SHA256_OID = re.compile(r"[0-9a-f]{64}", re.IGNORECASE)
+_OBJECT_FORMATS = {40: "sha1", 64: "sha256"}
+_HEX = re.compile(r"[0-9a-f]+", re.IGNORECASE)
 
 
 def _object_format_args(head_sha: str) -> list[str]:
     """``git init`` arguments selecting the object format ``head_sha`` belongs to."""
-    return ["--object-format=sha256"] if _SHA256_OID.fullmatch(head_sha) else []
+    name = _OBJECT_FORMATS.get(len(head_sha)) if _HEX.fullmatch(head_sha) else None
+    return [f"--object-format={name}"] if name else []
 
 
 def checkout_pr_head(
@@ -317,9 +319,11 @@ def checkout_pr_head(
     reviewer only needs to read the pointer files.
 
     The repository is initialised with the remote's object format, which
-    ``head_sha`` gives away: a 64-hex-digit id is SHA-256, and a plain
-    ``git init`` (SHA-1) cannot fetch from such a remote ("mismatched
-    algorithms"). Anything else leaves ``git init`` at git's default.
+    ``head_sha`` gives away: 64 hex digits is SHA-256, 40 is SHA-1. Fetching
+    into a repository of the other format fails ("mismatched algorithms"), and
+    a plain ``git init`` takes its format from the runner's git configuration
+    (``init.defaultObjectFormat``, ``GIT_DEFAULT_HASH``), so both are named
+    explicitly. Only an id that is not a full one leaves git's default in place.
 
     A checkout that fails part-way removes the directory it created, so a
     failing PR does not leave a half-populated tree behind; a caller-supplied
