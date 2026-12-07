@@ -107,7 +107,7 @@ _CR_DONE_MARKER = re.compile(
     r"(?im)^[>\s*_]*(?:Actionable comments posted:\s*\d+"
     r"|No actionable comments(?: were generated)?)\b"
 )
-_CR_REVIEWING = re.compile(r"between\s+`?([0-9a-f]{7,40})`?\s+and\s+`?([0-9a-f]{7,40})`?", re.I)
+_CR_REVIEWING = re.compile(r"between\s+`?([0-9a-f]{7,64})`?\s+and\s+`?([0-9a-f]{7,64})`?", re.I)
 
 _CR_CHECK_NAMES = re.compile(r"coderabbit", re.I)
 # The marker on CR's summary comment -- the one comment CR rewrites IN PLACE on

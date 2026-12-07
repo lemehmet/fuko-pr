@@ -55,7 +55,7 @@ _FIX_ACK_RE = re.compile(
     r"\b(?:fix(?:ed)?|address(?:ed)?|resolved?|implement(?:ed)?"
     r"|appl(?:y|ied)|correct(?:ed)?|done|in place)\b"
     r"[^.\n]{0,40}?"
-    r"\b[0-9a-f]{7,40}\b",
+    r"\b[0-9a-f]{7,64}\b",
     re.IGNORECASE,
 )
 _FIX_ACK_LEAD_RE = re.compile(

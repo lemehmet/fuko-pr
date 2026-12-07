@@ -281,6 +281,14 @@ def strip_agent_config(root: Path) -> list[str]:
     return removed
 
 
+_SHA256_OID = re.compile(r"[0-9a-f]{64}", re.IGNORECASE)
+
+
+def _object_format_args(head_sha: str) -> list[str]:
+    """``git init`` arguments selecting the object format ``head_sha`` belongs to."""
+    return ["--object-format=sha256"] if _SHA256_OID.fullmatch(head_sha) else []
+
+
 def checkout_pr_head(
     repo: str,
     number: int,
@@ -307,6 +315,11 @@ def checkout_pr_head(
     ``.gitattributes`` marks, which contacts an endpoint the repository can
     name (``.lfsconfig``) while the runner's git credentials are in scope. The
     reviewer only needs to read the pointer files.
+
+    The repository is initialised with the remote's object format, which
+    ``head_sha`` gives away: a 64-hex-digit id is SHA-256, and a plain
+    ``git init`` (SHA-1) cannot fetch from such a remote ("mismatched
+    algorithms"). Anything else leaves ``git init`` at git's default.
 
     A checkout that fails part-way removes the directory it created, so a
     failing PR does not leave a half-populated tree behind; a caller-supplied
@@ -342,7 +355,7 @@ def checkout_pr_head(
         f"pull/{number}/head",
     ]
     steps: list[tuple[list[str], dict[str, str]]] = [
-        (["git", "init", "--quiet", str(dest)], base_env),
+        (["git", "init", "--quiet", *_object_format_args(head_sha), str(dest)], base_env),
         (["git", "-C", str(dest), "remote", "add", "origin", url], base_env),
         (fetch, fetch_env),
         (["git", "-C", str(dest), "checkout", "--quiet", head_sha], base_env),
