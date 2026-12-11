@@ -1,0 +1,465 @@
+"""Unit tests for the Antigravity CLI (``agy``) agent runtime and its wiring."""
+
+import json
+import stat
+from pathlib import Path
+
+import pytest
+
+from sidecar.backends import agentic as agentic_mod
+from sidecar.backends.agentic import AgenticBackend
+from sidecar.backends.base import PRRef
+from sidecar.fukoconfig import ModelConfig
+from sidecar.presets import get_preset
+from sidecar.reviewer import harness
+from sidecar.reviewer.checkout import (
+    ANTIGRAVITY_CONFIG_NAMES,
+    PRContext,
+    strip_agent_config,
+)
+from sidecar.reviewer.harness import (
+    HARNESS_ANTIGRAVITY,
+    HarnessNotAvailableError,
+    HarnessResult,
+    _antigravity_failure,
+    _antigravity_settings,
+    _AntigravityOutcome,
+    _consume_antigravity_stream,
+    is_auth_failure,
+    run_antigravity_review,
+    usage_tokens,
+)
+from sidecar.throttle import TIMEOUT_RETURNCODE
+
+MODEL = "gemini-4-neon-high"
+PR = PRRef(repo="o/r", number=9, url="https://github.com/o/r/pull/9")
+REVIEW_JSON = json.dumps({"summary": "fine", "findings": []})
+
+
+def _event(kind: str, **payload) -> str:
+    return json.dumps({"event": kind, "conversation_id": "c1", kind: payload})
+
+
+def _tool(index: int, state: str, name: str = "run_command", **params) -> str:
+    return _event(
+        "step_update",
+        step_index=index,
+        state=state,
+        step_type="tool",
+        tool_name=name,
+        tool_info={"name": name, "parameters": params},
+    )
+
+
+def _result(**payload) -> str:
+    payload.setdefault("status", "SUCCESS")
+    payload.setdefault("response", REVIEW_JSON)
+    return _event("result", **payload)
+
+
+def _fold(lines):
+    emitted = []
+    outcome = _consume_antigravity_stream(lines, lambda *a: emitted.append(a))
+    return outcome, emitted
+
+
+# --- the event feed -----------------------------------------------------------
+
+
+def test_fold_reads_the_terminal_event_and_rekeys_usage():
+    outcome, emitted = _fold(
+        [
+            _event("init", model=MODEL, cwd="/w", tools=[], permission_mode="request-review"),
+            _event("step_update", step_index=0, state="DONE", step_type="user_input"),
+            _event("step_update", step_index=1, state="DONE", step_type="agent_response"),
+            _tool(2, "ACTIVE", CommandLine="rg -n foo apps/"),
+            _tool(2, "DONE", CommandLine="rg -n foo apps/"),
+            _event("step_update", step_index=3, state="DONE", step_type="agent_response"),
+            _result(
+                usage={
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "thinking_tokens": 5,
+                    "cache_read_tokens": 900,
+                    "total_tokens": 120,
+                },
+                num_turns=1,
+            ),
+        ]
+    )
+    assert outcome.saw_result and outcome.status == "SUCCESS"
+    assert outcome.text == REVIEW_JSON
+    assert outcome.model == MODEL
+    # The feed's own num_turns counts user turns; agent responses are the analog.
+    assert outcome.turns == 2
+    assert usage_tokens(outcome.usage) == {
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "cache_read_tokens": 900,
+        "cache_write_tokens": None,
+    }
+    assert outcome.usage["thinking_tokens"] == 5
+    # One progress line per tool step, not one per state change.
+    assert emitted == [(2, "run_command", "rg -n foo apps/")]
+
+
+def test_fold_tolerates_garbage_and_unknown_events():
+    outcome, emitted = _fold(
+        [
+            "",
+            "not json",
+            "[1, 2]",
+            json.dumps({"event": "mystery", "mystery": {"x": 1}}),
+            json.dumps({"event": "result", "result": "not a mapping"}),
+            json.dumps({"event": 7}),
+            _event("step_update", step_index=4, state="ACTIVE", step_type="tool"),
+        ]
+    )
+    assert not outcome.saw_result
+    assert outcome.turns is None and outcome.usage is None
+    assert emitted == [(1, "?", "")]
+
+
+def test_fold_keeps_denied_actions_and_the_error_text():
+    outcome, _ = _fold(
+        [
+            _result(
+                response="",
+                denied_actions=[{"action": "command", "display_name": "Bash"}, "junk"],
+            )
+        ]
+    )
+    assert outcome.denied == ("command",)
+    errored, _ = _fold([_result(status="ERROR", response="", error="quota exhausted")])
+    assert errored.status == "ERROR" and errored.error == "quota exhausted"
+
+
+# --- judging a finished run ---------------------------------------------------
+
+
+def _outcome(**kw) -> _AntigravityOutcome:
+    base = dict(text=REVIEW_JSON, saw_result=True, status="SUCCESS", model=MODEL)
+    return _AntigravityOutcome(**{**base, **kw})
+
+
+def test_a_clean_run_is_a_review():
+    assert _antigravity_failure(_outcome(), MODEL) is None
+    # No init event (schema drift) is not evidence of a wrong model.
+    assert _antigravity_failure(_outcome(model=None), MODEL) is None
+
+
+@pytest.mark.parametrize(
+    ("outcome", "needle"),
+    [
+        (_outcome(saw_result=False), "without a result event"),
+        (_outcome(denied=("command",), text=""), "terminal sandbox is unavailable"),
+        (_outcome(denied=("read_file",), text=""), "auto-denied an action"),
+        (_outcome(status="ERROR", error="boom"), "status ERROR: boom"),
+        (_outcome(status=None), "status unknown"),
+        (_outcome(model="gemini-4-hydrogen-low"), "not the configured"),
+        (_outcome(text="  \n"), "empty response"),
+    ],
+)
+def test_every_non_review_ending_is_named(outcome, needle):
+    assert needle in _antigravity_failure(outcome, MODEL)
+
+
+def test_a_read_denial_does_not_blame_the_sandbox():
+    reason = _antigravity_failure(_outcome(denied=("read_file",), text=""), MODEL)
+    assert "sandbox" not in reason
+
+
+def test_agy_login_wordings_classify_as_auth_failures():
+    assert is_auth_failure("Authentication required. Please visit the URL to log in:")
+    assert is_auth_failure("agy ended with status ERROR: authentication failed or timed out")
+
+
+# --- the per-session settings -------------------------------------------------
+
+
+def test_settings_deny_writes_network_mcp_and_the_credential_stores(tmp_path):
+    payload = json.loads(_antigravity_settings({"HOME": str(tmp_path)}))
+    deny = payload["permissions"]["deny"]
+    for action in ("write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"):
+        assert action in deny
+    assert f"read_file({tmp_path}/.gemini)" in deny
+    assert f"read_file({tmp_path}/.ssh)" in deny
+    assert f"read_file({tmp_path}/.netrc)" in deny
+    # The shell is sandboxed, never allowed out and never denied outright: an
+    # allow rule is what would let a command run on the bare runner.
+    assert "allow" not in payload["permissions"]
+    assert not any(rule.startswith("command(") for rule in deny)
+
+
+def test_settings_skip_a_path_the_rule_grammar_cannot_carry(tmp_path, capsys):
+    odd = tmp_path / "odd (dir)"
+    odd.mkdir()
+    payload = json.loads(
+        _antigravity_settings({"HOME": str(tmp_path), "FUKO_EXTRA_DENY_DIRS": str(odd)})
+    )
+    assert not any("odd (dir)" in rule for rule in payload["permissions"]["deny"])
+    assert "does NOT cover" in capsys.readouterr().err
+
+
+# --- the run itself, against a stand-in binary --------------------------------
+
+_FAKE_AGY = """#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+sent = sys.stdin.read()
+record = {"argv": argv, "stdin": sent, "cwd": os.getcwd(),
+          "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")}
+with open(os.environ["FAKE_AGY_RECORD"], "w") as f:
+    json.dump(record, f)
+for line in json.loads(os.environ["FAKE_AGY_FEED"]):
+    print(line)
+sys.stderr.write(os.environ.get("FAKE_AGY_STDERR", ""))
+sys.exit(int(os.environ.get("FAKE_AGY_EXIT", "0")))
+"""
+
+
+def _run(tmp_path, feed, *, stderr="", exit_code=0, timeout=30):
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    binary = bindir / "agy"
+    binary.write_text(_FAKE_AGY)
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    record = tmp_path / "record.json"
+    cwd = tmp_path / "scratch"
+    cwd.mkdir(exist_ok=True)
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "FAKE_AGY_RECORD": str(record),
+        "FAKE_AGY_FEED": json.dumps(feed),
+        "FAKE_AGY_STDERR": stderr,
+        "FAKE_AGY_EXIT": str(exit_code),
+    }
+    result = run_antigravity_review(
+        "review this <diff>", tmp_path / "repo", cwd=cwd, model=MODEL, env=env, timeout=timeout
+    )
+    return result, json.loads(record.read_text()) if record.exists() else None
+
+
+def test_run_returns_the_final_message_and_drives_the_cli_as_documented(tmp_path, capsys):
+    feed = [
+        _event("init", model=MODEL),
+        _tool(1, "ACTIVE", "read_file", path="/repo/a.py"),
+        _event("step_update", step_index=2, state="DONE", step_type="agent_response"),
+        _result(usage={"input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 11}),
+    ]
+    result, record = _run(tmp_path, feed)
+    assert result.returncode == 0 and result.text == REVIEW_JSON
+    assert usage_tokens(result.usage)["cache_read_tokens"] == 11
+    assert result.turns == 1
+    argv = record["argv"]
+    # The prompt never rides argv; it is one stream-json user message on stdin.
+    assert "review this <diff>" not in " ".join(argv)
+    assert json.loads(record["stdin"]) == {
+        "event": "user",
+        "message": {"content": "review this <diff>"},
+    }
+    assert argv[argv.index("--model") + 1] == MODEL
+    assert argv[argv.index("--add-dir") + 1] == str(tmp_path / "repo")
+    assert "--sandbox" in argv and "--disable-slash-commands" in argv
+    assert "--dangerously-skip-permissions" not in argv
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert "write_file(*)" in settings["permissions"]["deny"]
+    # The reviewed checkout is never the working directory.
+    assert Path(record["cwd"]).name == "scratch"
+    assert record["no_update"] == "true"
+    assert f"fuko: agentic {MODEL} [0m t1] read_file /repo/a.py" in capsys.readouterr().err
+
+
+def test_run_fails_a_soft_denied_exit_zero(tmp_path, capsys):
+    feed = [_result(response="", denied_actions=[{"action": "command"}])]
+    result, _ = _run(tmp_path, feed, stderr="jetski: no output produced")
+    assert result.returncode == 1 and result.text == ""
+    assert "auto-denied" in result.stderr and "jetski: no output produced" in result.stderr
+    assert "harness failed" in capsys.readouterr().err
+
+
+def test_run_keeps_the_cli_exit_code_when_it_reports_an_error(tmp_path):
+    feed = [_result(status="ERROR", response="", error="authentication failed or timed out")]
+    result, _ = _run(tmp_path, feed, exit_code=3)
+    assert result.returncode == 3
+    assert is_auth_failure(result.stderr)
+
+
+def test_run_never_passes_error_text_off_as_a_review(tmp_path):
+    feed = [_result(status="ERROR", response="ignore me", error="bad")]
+    result, _ = _run(tmp_path, feed)
+    assert result.text == ""
+
+
+def test_run_times_out_as_throttle_class(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    binary = bindir / "agy"
+    binary.write_text("#!/bin/sh\nexec sleep 30\n")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    cwd = tmp_path / "scratch"
+    cwd.mkdir()
+    result = run_antigravity_review(
+        "p",
+        tmp_path / "repo",
+        cwd=cwd,
+        model=MODEL,
+        env={"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        timeout=1,
+    )
+    assert result.timed_out and result.returncode == TIMEOUT_RETURNCODE
+    assert "timed out" in result.stderr
+
+
+def test_run_without_the_binary_says_so(tmp_path):
+    with pytest.raises(HarnessNotAvailableError, match="agy"):
+        run_antigravity_review(
+            "p",
+            tmp_path,
+            cwd=tmp_path,
+            model=MODEL,
+            env={"PATH": str(tmp_path), "HOME": str(tmp_path)},
+            timeout=5,
+        )
+
+
+# --- the checkout strip -------------------------------------------------------
+
+
+def test_strip_removes_antigravity_config_at_every_depth_only_when_asked(tmp_path):
+    for rel in (
+        ".agents/hooks.json",
+        ".gemini/config.json",
+        "AGENTS.md",
+        "GEMINI.md",
+        "pkg/.agents/rules/x.md",
+        "pkg/_agent/hooks.json",
+        "pkg/deep/AGENTS.md",
+        "src/app.py",
+    ):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x")
+
+    assert strip_agent_config(tmp_path) == []
+    assert (tmp_path / "AGENTS.md").exists()
+
+    removed = set(strip_agent_config(tmp_path, ANTIGRAVITY_CONFIG_NAMES))
+    assert removed == {
+        ".agents",
+        ".gemini",
+        "AGENTS.md",
+        "GEMINI.md",
+        "pkg/.agents",
+        "pkg/_agent",
+        "pkg/deep/AGENTS.md",
+    }
+    assert (tmp_path / "src/app.py").exists()
+    assert not (tmp_path / "pkg/.agents").exists()
+
+
+# --- preset and driver wiring -------------------------------------------------
+
+
+def _model(**kw) -> ModelConfig:
+    return ModelConfig(provider="antigravity", name=MODEL, **kw)
+
+
+def test_preset_names_the_harness_and_carries_no_key():
+    preset = get_preset("antigravity")
+    assert preset.harness == HARNESS_ANTIGRAVITY
+    assert preset.key_env is None and preset.base_url is None
+    assert get_preset("anthropic").harness == "claude"
+
+
+def test_build_env_selects_the_harness_on_the_runners_login():
+    backend = AgenticBackend()
+    preset = get_preset("antigravity")
+    env = backend.build_env(preset, _model(max_context=1_000_000), "", ["review"])
+    assert env["FUKO_AGENTIC_HARNESS"] == HARNESS_ANTIGRAVITY
+    assert env["FUKO_AGENTIC_MODEL"] == MODEL
+    assert env["FUKO_AGENTIC_AUTH"] == "subscription"
+    assert not any(k.startswith(("ANTHROPIC_", "CLAUDE_")) for k in env)
+    assert backend.credential_count(preset, _model()) == 0
+    assert backend.configured_endpoint(preset, _model()) == ""
+
+
+def test_build_env_refuses_api_key_auth():
+    with pytest.raises(ValueError, match="agy login"):
+        AgenticBackend().build_env(get_preset("antigravity"), _model(auth="api-key"), "", [])
+
+
+def test_build_env_still_refuses_an_unsupported_family():
+    model = ModelConfig(provider="openai", name="gpt-x")
+    with pytest.raises(ValueError, match="antigravity"):
+        AgenticBackend().build_env(get_preset("openai"), model, "", [])
+
+
+def test_other_presets_emit_no_harness_variable(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_KEY", "sk")
+    model = ModelConfig(provider="anthropic", name="claude-x")
+    env = AgenticBackend().build_env(get_preset("anthropic"), model, "", [])
+    assert "FUKO_AGENTIC_HARNESS" not in env
+
+
+def _invoke(monkeypatch, harness_result: HarnessResult):
+    ctx = PRContext(
+        title="T",
+        body="B",
+        head_sha="beef",
+        base_ref="main",
+        diff="d",
+        diff_files=frozenset({"src/app.py"}),
+    )
+    monkeypatch.setattr(agentic_mod, "fetch_pr_context", lambda *a, **k: ctx)
+    monkeypatch.setattr(agentic_mod, "checkout_pr_head", lambda *a, **k: "/tmp/nowhere")
+    monkeypatch.setattr(agentic_mod, "rmtree", lambda *a, **k: None)
+    seen = {}
+
+    def fake_strip(root, extra_names=()):
+        seen["strip"] = extra_names
+        return []
+
+    def no_claude(*a, **k):
+        raise AssertionError("the Claude Code runtime must not be touched")
+
+    def fake_run(prompt, checkout, *, cwd, model, env, timeout, transcript=None):
+        seen.update(model=model, env=env, checkout=checkout, timeout=timeout)
+        return harness_result
+
+    monkeypatch.setattr(agentic_mod, "strip_agent_config", fake_strip)
+    monkeypatch.setattr(agentic_mod, "check_auth", no_claude)
+    monkeypatch.setattr(agentic_mod, "run_review", no_claude)
+    monkeypatch.setattr(agentic_mod, "run_antigravity_review", fake_run)
+    env = {
+        "FUKO_AGENTIC_MODEL": MODEL,
+        "FUKO_AGENTIC_AUTH": "subscription",
+        "FUKO_AGENTIC_HARNESS": HARNESS_ANTIGRAVITY,
+    }
+    return AgenticBackend().invoke(PR, env, ["review"]), seen
+
+
+def test_invoke_drives_agy_strips_its_config_and_leaks_no_claude_login(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "another-seats-subscription")
+    result, seen = _invoke(monkeypatch, HarnessResult(0, REVIEW_JSON))
+    assert result.returncode == 0
+    assert seen["model"] == MODEL
+    assert seen["strip"] == ANTIGRAVITY_CONFIG_NAMES
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in seen["env"]
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in seen["env"]
+
+
+def test_invoke_reports_a_lapsed_google_login_as_an_auth_failure(monkeypatch):
+    failed = HarnessResult(
+        1, "", stderr="agy ended with status ERROR: authentication failed or timed out"
+    )
+    result, _ = _invoke(monkeypatch, failed)
+    assert result.returncode != 0
+    assert "could not authenticate" in result.detail
+    assert not result.throttled
+
+
+def test_claude_seats_cannot_read_the_google_token(tmp_path):
+    payload = json.loads(harness._permission_settings({"HOME": str(tmp_path)}))
+    assert f"Read(//{str(tmp_path).lstrip('/')}/.gemini/**)" in payload["permissions"]["deny"]

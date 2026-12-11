@@ -187,6 +187,33 @@ AGENT_CONFIG_NAMES = (".claude", ".mcp.json")
 #: they cannot be folded into the name-matched set above.
 AGENT_CONFIG_ROOT_PATHS = (".cursor", ".github/copilot-instructions.md")
 
+#: What the Antigravity CLI (``agy``) discovers in a workspace folder, cleared
+#: at every depth IN ADDITION to :data:`AGENT_CONFIG_NAMES` when that harness
+#: is the one about to run (``strip_agent_config(..., extra_names=...)``).
+#:
+#: Unlike the ``.claude`` strip this is not defense in depth -- it is the only
+#: defense. ``agy`` treats an ``--add-dir`` root as a workspace folder and loads
+#: customization from it: ``.agents/hooks.json`` (arbitrary commands, run
+#: outside the sandbox), ``.agents/mcp_config.json``, plugins, skills, custom
+#: agents, and the ``AGENTS.md`` / ``GEMINI.md`` rule files; ``.agent``,
+#: ``_agents`` and ``_agent`` are legacy spellings of the same folder. A root
+#: ``.gemini/config.json`` can redirect discovery into ANY subdirectory
+#: (``personal_customization_dir``), which is why every depth is cleared and
+#: not just the root. All verified on agy 1.5.29 -- see
+#: :func:`sidecar.reviewer.harness.run_antigravity_review`.
+#:
+#: Kept out of the default set on purpose: ``AGENTS.md`` is ordinary project
+#: documentation to a Claude Code seat, which never loads it as instructions.
+ANTIGRAVITY_CONFIG_NAMES = (
+    ".agents",
+    ".agent",
+    "_agents",
+    "_agent",
+    ".gemini",
+    "AGENTS.md",
+    "GEMINI.md",
+)
+
 
 def _has_symlinked_parent(target: Path, root: Path) -> bool:
     """Whether any directory component between ``root`` and ``target`` is a link.
@@ -232,7 +259,7 @@ def _remove_path(target: Path) -> bool:
     return True
 
 
-def strip_agent_config(root: Path) -> list[str]:
+def strip_agent_config(root: Path, extra_names: tuple[str, ...] = ()) -> list[str]:
     """Delete agent-runtime config from a checkout; return what was removed.
 
     Defense in depth behind the clean working directory in
@@ -245,6 +272,8 @@ def strip_agent_config(root: Path) -> list[str]:
 
     :data:`AGENT_CONFIG_NAMES` is cleared at every depth (a nested project root
     is a project root); :data:`AGENT_CONFIG_ROOT_PATHS` only at ``root``.
+    ``extra_names`` joins the every-depth set for a harness that discovers more
+    (:data:`ANTIGRAVITY_CONFIG_NAMES`).
     Returned entries are always repository-relative, so a nested hit reads
     ``packages/x/.claude`` rather than a bare name.
 
@@ -255,6 +284,7 @@ def strip_agent_config(root: Path) -> list[str]:
     review over.
     """
     removed: list[str] = []
+    names = frozenset(AGENT_CONFIG_NAMES) | frozenset(extra_names)
     for rel in AGENT_CONFIG_ROOT_PATHS:
         target = root / rel
         # A multi-component root path (`.github/copilot-instructions.md`) can be
@@ -271,12 +301,12 @@ def strip_agent_config(root: Path) -> list[str]:
             # walking it on a large repo is pure cost.
             if name == ".git":
                 dirnames.remove(name)
-            elif name in AGENT_CONFIG_NAMES:
+            elif name in names:
                 if _remove_path(here / name):
                     removed.append(str((here / name).relative_to(root)))
                 dirnames.remove(name)
         for name in filenames:
-            if name in AGENT_CONFIG_NAMES and _remove_path(here / name):
+            if name in names and _remove_path(here / name):
                 removed.append(str((here / name).relative_to(root)))
     return removed
 

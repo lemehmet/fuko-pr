@@ -49,6 +49,7 @@ from ..objectstore import BlobStoreConfig, local_blob_root
 from ..logfmt import flatten_for_log as _flatten_for_log
 from ..presets import CredentialGapError, ProviderPreset, provider_key_vars, resolve_credentials
 from ..reviewer.checkout import (
+    ANTIGRAVITY_CONFIG_NAMES,
     CheckoutError,
     checkout_pr_head,
     fetch_pr_context,
@@ -56,6 +57,7 @@ from ..reviewer.checkout import (
 )
 from ..reviewer.harness import (
     DEFAULT_MAX_TURNS,
+    HARNESS_ANTIGRAVITY,
     HarnessNotAvailableError,
     HarnessResult,
     _ENV_EXTRA_DENY_DIRS,
@@ -63,6 +65,7 @@ from ..reviewer.harness import (
     check_auth,
     is_auth_failure,
     is_key_rejection,
+    run_antigravity_review,
     run_review,
     usage_tokens,
 )
@@ -307,6 +310,10 @@ _ENV_INSTRUCTIONS = "FUKO_AGENTIC_INSTRUCTIONS"
 # `sidecar.reviewer.prompt.build_prompt`).
 _ENV_KNOWLEDGE = "FUKO_AGENTIC_KNOWLEDGE"
 _ENV_AUTH = "FUKO_AGENTIC_AUTH"
+# Which agent runtime `invoke` drives, when it is not headless Claude Code.
+# Emitted only for a preset that names another one (`ProviderPreset.harness`),
+# so every existing entry's environment is unchanged.
+_ENV_HARNESS = "FUKO_AGENTIC_HARNESS"
 # Per-entry opt-in to the coverage ledger (#157). Present-and-"1" is the only
 # enabled form: an unset variable is the default-off seat, and every other value
 # reads as off rather than being guessed at, so a config typo cannot switch on a
@@ -734,12 +741,24 @@ class AgenticBackend:
         in its own variable and with the opposite polarity -- present only to
         DISABLE (#159), because Tier 1 defaults on.
         """
-        if preset.litellm_prefix != "anthropic/":
+        antigravity = preset.harness == HARNESS_ANTIGRAVITY
+        if antigravity:
+            # The Antigravity CLI reviews on the runner's own `agy login`
+            # session and nothing else. Checked against the entry's RAW field,
+            # because `_resolve_auth` answers `subscription` for this preset
+            # unconditionally and would otherwise hide the misconfiguration.
+            if model.auth == _AUTH_API_KEY:
+                raise ValueError(
+                    f"provider '{model.provider}' authenticates as the runner's own "
+                    f"`agy login` session (a Google AI plan); auth = 'api-key' has "
+                    f"nothing to send. Remove `auth` from this entry or set "
+                    f"auth = 'subscription'."
+                )
+        elif preset.litellm_prefix != "anthropic/":
             raise ValueError(
-                f"backend 'agentic' currently supports only the 'anthropic' preset "
-                f"(its harness is headless Claude Code); got provider "
-                f"'{model.provider}'. Other model families arrive with an OSS "
-                f"harness -- until then run them on the pr-agent backend."
+                f"backend 'agentic' supports the 'anthropic' preset family (headless "
+                f"Claude Code) and 'antigravity' (Google's agy CLI); got provider "
+                f"'{model.provider}'. Run other model families on the pr-agent backend."
             )
         auth = self._resolve_auth(preset, model)
         # Both refusals below are ABOVE the auth branch on purpose. The
@@ -775,6 +794,8 @@ class AgenticBackend:
                     f"{preset.key_env or '<no key env>'}."
                 )
         env: dict[str, str] = {_ENV_MODEL: model.name, _ENV_AUTH: auth}
+        if antigravity:
+            env[_ENV_HARNESS] = HARNESS_ANTIGRAVITY
         if auth == _AUTH_API_KEY:
             credentials = resolve_credentials(preset)
             key = credentials[model.credential - 1] if model.credential <= len(credentials) else ""
@@ -812,7 +833,10 @@ class AgenticBackend:
         # enough the day a second agentic seat went active. `max_context`
         # already drives the runner's context-fit routing, so this keeps one
         # source of truth for both consumers.
-        if model.max_context:
+        #
+        # Claude Code's variable, so not for the Antigravity CLI, which sizes
+        # its own window; `max_context` still drives the runner's routing there.
+        if model.max_context and not antigravity:
             env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(model.max_context)
         # Read off the entry the runner hands in, which on a FAILOVER attempt is
         # the backup already carrying the rescued branch's ledger flags: the
@@ -858,7 +882,14 @@ class AgenticBackend:
         key-holding user almost always means; a runner with no key is a
         subscription runner. Pin the field explicitly when both are present --
         that is the case where the default would quietly charge per token.
+
+        An ``antigravity`` preset is always ``subscription``: its only
+        credential is the runner's ``agy login`` session, so there is no key to
+        prefer and nothing for ``api-key`` to mean (``build_env`` refuses an
+        entry that asks for it).
         """
+        if preset.harness == HARNESS_ANTIGRAVITY:
+            return _AUTH_SUBSCRIPTION
         if model.auth != "auto":
             return model.auth
         try:
@@ -980,6 +1011,7 @@ class AgenticBackend:
                 f"no model name in the harness environment ({_ENV_MODEL} unset or empty)",
             )
         auth = env.get(_ENV_AUTH, _AUTH_SUBSCRIPTION)
+        antigravity = env.get(_ENV_HARNESS) == HARNESS_ANTIGRAVITY
 
         provider_key_vars = _provider_key_vars()
         # A renamed `FUKO_TRANSCRIPT_STORE_CREDS_ENV_PREFIX` puts the store's
@@ -1072,18 +1104,26 @@ class AgenticBackend:
         # will actually read, so log it — the absent case especially, since
         # with unknown-model enforcement disabled that seat silently reviews
         # at the harness's ~200k default while its receipt reads done.
-        print(
-            "fuko: agentic harness %s: CLAUDE_CODE_MAX_CONTEXT_TOKENS=%s"
-            % (
-                env.get(_ENV_MODEL, "?"),
-                harness_env.get(
-                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
-                    "ABSENT (harness default ~200k)",
+        if not antigravity:
+            print(
+                "fuko: agentic harness %s: CLAUDE_CODE_MAX_CONTEXT_TOKENS=%s"
+                % (
+                    env.get(_ENV_MODEL, "?"),
+                    harness_env.get(
+                        "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+                        "ABSENT (harness default ~200k)",
+                    ),
                 ),
-            ),
-            file=sys.stderr,
-        )
-        if auth == _AUTH_API_KEY:
+                file=sys.stderr,
+            )
+        if antigravity:
+            # Nothing to inject and nothing of Claude's to probe: the Antigravity
+            # CLI finds its own Google login under HOME, which never left the
+            # environment. In particular the runner's CLAUDE_CODE_OAUTH_TOKEN --
+            # another seat's subscription -- must not ride into this process. A
+            # missing login surfaces from the run itself as an auth failure.
+            pass
+        elif auth == _AUTH_API_KEY:
             for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", *_MODEL_ROUTING_VARS):
                 if key in env:
                     harness_env[key] = env[key]
@@ -1231,7 +1271,10 @@ class AgenticBackend:
                 knowledge=env.get(_ENV_KNOWLEDGE, ""),
                 prior_state=carried.text,
             )
-            strip_agent_config(Path(checkout))
+            # The Antigravity CLI loads hooks and rules from the checkout
+            # itself; for that harness this strip is the boundary, not a
+            # backstop (`ANTIGRAVITY_CONFIG_NAMES`).
+            strip_agent_config(Path(checkout), ANTIGRAVITY_CONFIG_NAMES if antigravity else ())
             # Minted at run START (#236): `run_metrics.record()` inserts the
             # `review_runs` row after the run and never returns its id, so a
             # transcript cannot be keyed on it and carries its own identity.
@@ -1240,16 +1283,29 @@ class AgenticBackend:
                 if refused
                 else open_transcript(_transcript_secrets(harness_env, token), label=model_name)
             )
-            result = run_review(
-                prompt,
-                Path(checkout),
-                cwd=workdir,
-                model=model_name,
-                env=harness_env,
-                timeout=self.tool_timeout,
-                max_turns=self.max_turns,
-                transcript=transcript,
-            )
+            if antigravity:
+                # No turn cap: the CLI has no such flag, so the wall-clock
+                # `tool_timeout` is the only bound on this harness.
+                result = run_antigravity_review(
+                    prompt,
+                    Path(checkout),
+                    cwd=workdir,
+                    model=model_name,
+                    env=harness_env,
+                    timeout=self.tool_timeout,
+                    transcript=transcript,
+                )
+            else:
+                result = run_review(
+                    prompt,
+                    Path(checkout),
+                    cwd=workdir,
+                    model=model_name,
+                    env=harness_env,
+                    timeout=self.tool_timeout,
+                    max_turns=self.max_turns,
+                    transcript=transcript,
+                )
         except HarnessNotAvailableError as e:
             harness_failure = str(e)
         except OSError as e:

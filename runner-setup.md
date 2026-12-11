@@ -46,6 +46,40 @@ A Linux x64 host with:
   same preset go in numbered siblings (`QWEN_TOKEN_PLAN_KEY_2`, `_3`, …), each
   exported the same way; they are drained in order (see the README).
 
+- **For an `antigravity` seat only** (Gemini on a Google AI plan): Google's
+  Antigravity CLI, `agy`, on the runner's `PATH`, logged in as the job's user,
+  with its terminal sandbox working. Read the security section of
+  [`docs/agentic-reviewer.md`](docs/agentic-reviewer.md#gemini-on-a-google-ai-plan-antigravity)
+  before provisioning: this runtime gives the model a (sandboxed) shell, and it
+  stores a Google OAuth token scoped to the whole Cloud platform on the runner.
+
+  ```bash
+  curl -fsSL https://antigravity.google/cli/install.sh | bash   # -> ~/.local/bin/agy
+  agy login        # prints a URL; sign in elsewhere, paste the code back
+  agy models       # the slugs an entry may name
+  ```
+
+  The sandbox needs unprivileged user namespaces. Ubuntu 24.04 and later block
+  them through AppArmor, and without them every review fails with
+  `agy auto-denied an action headless mode cannot approve: command`. Allow them
+  for this one binary rather than host-wide:
+
+  ```text
+  # /etc/apparmor.d/agy   (then: apparmor_parser -r /etc/apparmor.d/agy)
+  abi <abi/4.0>,
+  include <tunables/global>
+  profile agy /home/*/.local/bin/agy flags=(unconfined) {
+    userns,
+    include if exists <local/agy>
+  }
+  ```
+
+  Pin the version: the harness disables the CLI's self-update per run, so it
+  only changes when you reinstall. Before moving to a new version, re-check
+  that a `.agents/hooks.json` planted in an `--add-dir` directory whose
+  `ANTIGRAVITY_CONFIG_NAMES` were removed does not fire — that strip is the
+  only thing between a pull request and a command on this runner.
+
 - **For a `codex-proxy` seat only**: an Anthropic-to-Codex translator on the
   runner. ChatGPT/Codex serves no Anthropic-compatible `/v1/messages`, so this
   preset is not a base-URL swap like the other gateways — the harness speaks

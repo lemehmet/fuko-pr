@@ -29,6 +29,13 @@ class ProviderPreset:
     ``key_env`` names the FIRST credential. A preset may be backed by several,
     each an independent quota bucket, supplied as numbered siblings of that
     name -- see :func:`resolve_credentials`.
+
+    ``harness`` names the agent runtime the agentic backend drives for this
+    preset: ``"claude"`` (headless Claude Code, which every ``anthropic/``
+    preset uses) or ``"antigravity"`` (Google's ``agy`` CLI). It is a property
+    of the preset rather than of the entry because the runtime is what reaches
+    the provider -- an entry cannot pick one independently of where its model
+    lives.
     """
 
     litellm_prefix: str
@@ -36,6 +43,7 @@ class ProviderPreset:
     key_env: str | None = None
     quirks: dict[str, object] = field(default_factory=dict)
     requires_base_url: bool = False
+    harness: str = "claude"
 
 
 PRESETS: dict[str, ProviderPreset] = {
@@ -223,6 +231,36 @@ PRESETS: dict[str, ProviderPreset] = {
         litellm_prefix="anthropic/",
         key_env="ANTHROPIC_COMPAT_KEY",
         requires_base_url=True,
+    ),
+    # Gemini on a Google AI plan (Pro/Ultra), through Google's own Antigravity
+    # CLI (`agy`) running headless on the runner. Added 2026-12-11.
+    #
+    # NOT a base-URL swap and NOT a translator, and the reason is contractual
+    # rather than technical: Google's Antigravity terms name using the plan's
+    # OAuth token inside third-party software, and repurposing the CLI "as a
+    # raw model proxy for an external agent loop", as prohibited -- so the
+    # `codex-proxy` shape (plan login -> translator -> Claude Code) is exactly
+    # what must not be built here. Running the UNMODIFIED CLI headless, called
+    # as a tool from another harness, is what the same terms permit. Hence a
+    # second agent runtime behind the agentic backend (`harness`), with its own
+    # isolation story: sidecar/reviewer/harness.py, `run_antigravity_review`.
+    #
+    # No key and no endpoint: the credential is the runner's own `agy login`
+    # session (a token file under ~/.gemini), so `auth` is always subscription
+    # and an entry asking for `api-key` is refused. The Gemini API proper --
+    # an AI Studio key, billed per token against the plan's monthly credits --
+    # is a different product this preset does not reach.
+    #
+    # The `gemini/` prefix only labels the model id in markers and metrics;
+    # nothing here goes through LiteLLM, and the pr-agent backend cannot use
+    # this preset (it has no key to give it).
+    #
+    # Name the slug exactly as `agy models` prints it, effort suffix included
+    # (`gemini-4-neon-high`): the runtime fails the run when the session
+    # reports a different model than the entry asked for.
+    "antigravity": ProviderPreset(
+        litellm_prefix="gemini/",
+        harness="antigravity",
     ),
 }
 

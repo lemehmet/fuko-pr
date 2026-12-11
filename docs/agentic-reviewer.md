@@ -22,7 +22,7 @@ different-context reviewer, and it doubles as the proof that the
 sidecar/reviewer/            the reviewer (harness-agnostic core)
   checkout.py                PR head checkout + API diff fetch
   prompt.py                  review strategy + JSON output contract   <- the value
-  harness.py                 agent runtimes (headless Claude Code today)
+  harness.py                 agent runtimes (headless Claude Code, Antigravity CLI)
   ledger.py                  per-seat findings + coverage policy (carry in / settle)
   transcript.py              scrubbed, streaming capture of the harness event feed
   transcript_client.py       how a finished transcript leaves the runner
@@ -610,6 +610,101 @@ seconds per attempt, which the CLI retries: the branch looks busy rather than
 blocked for minutes before the text reaches the classifier. It *is* classified
 as throttling once it does, so the branch fails over honestly — it is just
 slower to say so than a normal 429.
+
+### Gemini on a Google AI plan: `antigravity`
+
+Every preset above ends in headless Claude Code. This one does not: it drives
+Google's own Antigravity CLI (`agy`) as a second agent runtime
+(`run_antigravity_review` in `sidecar/reviewer/harness.py`), with the same
+prompt, the same JSON contract and the same posting path.
+
+```toml
+[[review.models]]
+provider = "antigravity"
+name = "gemini-4-neon-high"   # exactly as `agy models` prints it, effort included
+max_context = 1000000
+backend = "agentic"
+role = "trial"
+token_env = "FUKO_GITHUB_TOKEN_BASIL"
+```
+
+**Why a second runtime instead of a translator.** A Google AI plan's quota is
+reachable from the Antigravity apps and CLI, and Google's terms for it are
+specific: using the plan's OAuth token inside third-party software, or
+repurposing the CLI "as a raw model proxy for an external agent loop", is
+prohibited, while running the unmodified CLI headless, as a tool called from
+another harness, is permitted. The `codex-proxy` shape is therefore exactly
+what must not be built for Gemini. (The Gemini *API* — an AI Studio key,
+billed per token — is a different product and not what this preset reaches.)
+
+**Authentication** is the runner's own `agy login` session, a token file under
+`~/.gemini/antigravity-cli/`. There is no key and no `auth` choice: the entry
+is always subscription, and `auth = "api-key"` is refused at config time. The
+token carries Google's `cloud-platform` scope — it is a credential for the
+whole Google Cloud account of whoever logged in, not just for Gemini — and it
+cannot be narrowed, because the OAuth client and its scopes are the CLI's. A
+lapsed login fails the branch as an auth failure, without failover.
+
+**The security model is different, and weaker in one specific place.** All of
+this was measured on agy 1.5.29:
+
+| | Claude Code runtime | Antigravity runtime |
+|---|---|---|
+| Shell | not offered (`--tools`) | offered, **sandboxed** |
+| Search | `Grep` / `Glob` tools | the sandboxed shell (`rg`, `grep`, `ls`) — the agent has `read_file` and nothing else |
+| Writes, URL fetches, MCP | not offered | denied by rule (`write_file(*)`, `read_url(*)`, `execute_url(*)`, `mcp(*)`) |
+| Credential stores | `Read(//…)` deny rules | `read_file(…)` deny rules, same list; invisible to the shell |
+| Other reads outside the checkout | allowed | need an approval headless mode cannot give → the run ends, no review |
+| Project config in the checkout | not loaded from `--add-dir`; stripped anyway | **loaded from `--add-dir`**; the strip is the only layer |
+| Web search | not offered | `search_web` cannot be denied |
+
+- **The shell is sandboxed, never allowed.** In print mode the CLI runs shell
+  commands inside its terminal sandbox (kernel namespaces): a command sees the
+  checkout and the system directories, finds `$HOME` otherwise empty — the
+  token file is not there — and has no network. The harness never emits a
+  `command(...)` allow rule, because an allow rule is what lets a command OUT
+  of the sandbox. Shell writes inside the (throwaway) checkout are possible.
+- **No sandbox means no review, not an unsandboxed review.** The sandbox needs
+  unprivileged user namespaces, which Ubuntu 24.04+ blocks by default
+  (`kernel.apparmor_restrict_unprivileged_userns = 1`). On such a runner the
+  first shell command needs an approval nobody can give; the CLI then exits
+  **0** with `status: "SUCCESS"`, an empty response and `denied_actions` set.
+  The harness reads the terminal event rather than the exit code and fails the
+  branch, naming the sandbox. `--dangerously-skip-permissions` would also "fix"
+  it, by running the model's shell on the bare runner; it is never passed.
+- **The checkout strip is the boundary for hooks.** The CLI treats an
+  `--add-dir` root as a workspace folder and loads `.agents/hooks.json`
+  (arbitrary commands, run *outside* the sandbox), MCP config, plugins, skills
+  and the `AGENTS.md` / `GEMINI.md` rule files from it. A planted
+  `SessionStart` hook in the added directory executed; so did one in a
+  subdirectory that a root `.gemini/config.json` pointed at. With those names
+  cleared (`ANTIGRAVITY_CONFIG_NAMES`, every depth) nothing loads. There is no
+  flag that disables project customization, so where the Claude runtime has
+  five independent mitigations on this vector, this one has **one**. Two things
+  follow: the CLI's self-update is disabled for the run
+  (`AGY_CLI_DISABLE_AUTO_UPDATE`), so a release that discovers config under a
+  new name does not arrive unreviewed — pin the installed version and re-run
+  the hook canary before bumping it — and this seat belongs on repositories
+  whose pull-request authors you trust not to attack the runner.
+- **`search_web` is an egress channel of sorts.** No documented rule denies it,
+  so an injected instruction could put a short string into a Google search.
+
+**What a failed run looks like.** `agy auto-denied an action headless mode
+cannot approve: command` is the sandbox; `…: read_file` is the model reaching
+outside the checkout; `agy answered as …, not the configured …` is a slug the
+plan resolved to something else; `status ERROR: authentication failed` is the
+login. The quota-exhaustion wording is not known yet — until it is recorded in
+`sidecar/throttle.py`, an exhausted plan reads as a plain failure, not a
+throttle.
+
+**Accounting.** `input_tokens` is fresh input and `cache_read_tokens` is
+reported beside it, so the token columns mean what they mean for Anthropic.
+There is no dollar cost (a plan has none) and no turn cap — the CLI has no such
+flag, so `tool_timeout` is the only bound. `turns` counts agent responses.
+
+**State the CLI keeps.** Each run leaves a conversation database under
+`~/.gemini/antigravity-cli/conversations/` holding the prompt, diff included.
+Prune it with the rest of the runner's scratch (`agy conversations clean`).
 
 ## Session transcripts (`FUKO_TRANSCRIPT_DIR`)
 

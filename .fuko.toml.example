@@ -43,7 +43,7 @@ tools = ["review", "improve"]   # PR-Agent tools to run
 #
 # Known presets: zai-coding, ollama, ollama-cloud, lemonade, openrouter,
 # prodia, anthropic, openai, qwen-anthropic, zai-anthropic, kimi-code,
-# codex-proxy, anthropic-compatible. (lemonade = any Lemonade server,
+# codex-proxy, anthropic-compatible, antigravity. (lemonade = any Lemonade server,
 # e.g. a LAN AMD box; OpenAI-compatible, no real auth — set LEMONADE_API_KEY
 # to any non-empty value and point base_url at the host. prodia = a rented
 # OpenAI-compatible GPU box, key from PRODIA_KEY; it has no default base_url,
@@ -62,7 +62,10 @@ tools = ["review", "improve"]   # PR-Agent tools to run
 # pay-per-token key); agentic + api-key, name the plain slug (`k3.1-pro`,
 # never the `[1m]` spelling). anthropic-compatible = any other gateway
 # speaking the Anthropic Messages API; it has no default endpoint, so the
-# entry must set base_url.)
+# entry must set base_url. antigravity = Gemini on a Google AI plan, through
+# Google's own `agy` CLI logged in ON THE RUNNER -- agentic only, no key and
+# no `auth`, name the slug as `agy models` prints it (`gemini-4-neon-high`);
+# read docs/agentic-reviewer.md first, its security model differs.)
 #
 # `auth` (agentic backend only): "auto" (default) | "api-key" | "subscription".
 # api-key reads the preset's key env var; subscription runs as the runner's own
