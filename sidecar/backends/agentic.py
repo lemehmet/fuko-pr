@@ -53,6 +53,7 @@ from ..reviewer.checkout import (
     CheckoutError,
     checkout_pr_head,
     fetch_pr_context,
+    remaining_agent_config,
     strip_agent_config,
 )
 from ..reviewer.harness import (
@@ -1275,6 +1276,17 @@ class AgenticBackend:
             # itself; for that harness this strip is the boundary, not a
             # backstop (`ANTIGRAVITY_CONFIG_NAMES`).
             strip_agent_config(Path(checkout), ANTIGRAVITY_CONFIG_NAMES if antigravity else ())
+            if antigravity:
+                # ...and so, for that harness only, it has to have WORKED. The
+                # strip is best-effort by contract (a failed delete is not
+                # worth a Claude review); here a survivor is a hook the CLI
+                # would run, so the run does not start.
+                left = remaining_agent_config(Path(checkout), ANTIGRAVITY_CONFIG_NAMES)
+                if left:
+                    raise CheckoutError(
+                        "could not remove agent config the Antigravity CLI would load "
+                        f"from the checkout: {', '.join(left[:5])}"
+                    )
             # Minted at run START (#236): `run_metrics.record()` inserts the
             # `review_runs` row after the run and never returns its id, so a
             # transcript cannot be keyed on it and carries its own identity.
@@ -1310,6 +1322,10 @@ class AgenticBackend:
             harness_failure = str(e)
         except OSError as e:
             harness_failure = f"could not prepare the review sandbox: {e}"
+        except CheckoutError as e:
+            # Only the post-strip check raises this from inside the try (the
+            # checkout itself is made, and its failure handled, above).
+            harness_failure = str(e)
         finally:
             if transcript is not None:
                 transcript.close()

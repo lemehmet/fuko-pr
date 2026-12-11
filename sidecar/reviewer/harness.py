@@ -1183,6 +1183,13 @@ def _drive(
         stream = proc.stdout if transcript is None else _tee(proc.stdout, transcript)
         outcome = (fold or _consume_stream)(stream, emit)
         proc.wait()
+    except BaseException:
+        # A fold that raises (or a Ctrl-C) must not leave the harness running:
+        # the caller deletes the checkout on its way out, and the timer that
+        # would eventually have killed the child is cancelled just below.
+        _signal_group(proc, signal.SIGKILL)
+        proc.wait()
+        raise
     finally:
         timer.cancel()
         # Closed here rather than only by the caller: the feed is over the
@@ -1385,8 +1392,14 @@ def _consume_antigravity_stream(lines, emit) -> _AntigravityOutcome:
             step_type = payload.get("step_type")
             if step_type == "agent_response" and payload.get("state") == "DONE":
                 responses += 1
-            elif step_type == "tool" and payload.get("step_index") not in announced:
-                announced.add(payload.get("step_index"))
+            elif step_type == "tool":
+                # Only a hashable index can be remembered; a list or object
+                # there is a malformed event, skipped like any other rather
+                # than raised out of the fold.
+                index = payload.get("step_index")
+                if not isinstance(index, (int, str)) or index in announced:
+                    continue
+                announced.add(index)
                 info = payload.get("tool_info")
                 params = info.get("parameters") if isinstance(info, dict) else None
                 emit(

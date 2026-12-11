@@ -1,6 +1,7 @@
 """Unit tests for the Antigravity CLI (``agy``) agent runtime and its wiring."""
 
 import json
+import os
 import stat
 import time
 from pathlib import Path
@@ -14,6 +15,8 @@ from sidecar.fukoconfig import ModelConfig
 from sidecar.presets import get_preset
 from sidecar.reviewer import harness
 from sidecar.reviewer.checkout import (
+    CheckoutError,
+    remaining_agent_config,
     ANTIGRAVITY_CONFIG_NAMES,
     PRContext,
     strip_agent_config,
@@ -435,7 +438,7 @@ def test_other_presets_emit_no_harness_variable(monkeypatch):
     assert "FUKO_AGENTIC_HARNESS" not in env
 
 
-def _invoke(monkeypatch, harness_result: HarnessResult):
+def _invoke(monkeypatch, harness_result: HarnessResult, leftover=()):
     ctx = PRContext(
         title="T",
         body="B",
@@ -461,6 +464,7 @@ def _invoke(monkeypatch, harness_result: HarnessResult):
         return harness_result
 
     monkeypatch.setattr(agentic_mod, "strip_agent_config", fake_strip)
+    monkeypatch.setattr(agentic_mod, "remaining_agent_config", lambda *a: list(leftover))
     monkeypatch.setattr(agentic_mod, "check_auth", no_claude)
     monkeypatch.setattr(agentic_mod, "run_review", no_claude)
     monkeypatch.setattr(agentic_mod, "run_antigravity_review", fake_run)
@@ -482,6 +486,15 @@ def test_invoke_drives_agy_strips_its_config_and_leaks_no_claude_login(monkeypat
     assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in seen["env"]
 
 
+def test_invoke_does_not_start_agy_over_config_the_strip_left_behind(monkeypatch):
+    # The strip is best-effort; for this harness a survivor is a hook that
+    # would run, so the branch fails before the CLI is started.
+    result, seen = _invoke(monkeypatch, HarnessResult(0, REVIEW_JSON), leftover=("pkg/.agents",))
+    assert result.returncode != 0
+    assert "pkg/.agents" in result.detail
+    assert "model" not in seen  # run_antigravity_review was never called
+
+
 def test_invoke_reports_a_lapsed_google_login_as_an_auth_failure(monkeypatch):
     failed = HarnessResult(
         1, "", stderr="agy ended with status ERROR: authentication failed or timed out"
@@ -495,3 +508,68 @@ def test_invoke_reports_a_lapsed_google_login_as_an_auth_failure(monkeypatch):
 def test_claude_seats_cannot_read_the_google_token(tmp_path):
     payload = json.loads(harness._permission_settings({"HOME": str(tmp_path)}))
     assert f"Read(//{str(tmp_path).lstrip('/')}/.gemini/**)" in payload["permissions"]["deny"]
+
+
+def test_a_malformed_step_index_is_skipped_not_raised():
+    # A list or object where the index belongs is a valid JSON event the fold
+    # cannot remember; raising there would abandon a running CLI.
+    seen = []
+    lines = [
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {"step_type": "tool", "step_index": bad, "tool_name": "read_file"},
+            }
+        )
+        for bad in ([1], {"a": 1}, None)
+    ] + [_tool(7, "DONE", "read_file", path="/repo/a.py"), _result()]
+    outcome = _consume_antigravity_stream(lines, lambda *a: seen.append(a))
+    assert outcome.saw_result and len(seen) == 1
+
+
+def test_a_fold_that_raises_kills_the_cli(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    binary = bindir / "agy"
+    pidfile = tmp_path / "pid"
+    binary.write_text(f"#!/bin/sh\necho $$ > {pidfile}\necho line\nexec sleep 60\n")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+
+    def _boom(lines, emit):
+        for _ in lines:
+            raise RuntimeError("fold failed")
+
+    with pytest.raises(RuntimeError, match="fold failed"):
+        harness._drive(
+            [str(binary)],
+            prompt="p",
+            cwd=tmp_path,
+            env={"PATH": "/usr/bin:/bin"},
+            timeout=30,
+            emit=lambda *a: None,
+            fold=_boom,
+        )
+    pid = int(pidfile.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_leftover_config_is_found_at_every_depth(tmp_path):
+    (tmp_path / "pkg" / ".agents").mkdir(parents=True)
+    (tmp_path / "pkg" / "deep" / "GEMINI.md").parent.mkdir()
+    (tmp_path / "pkg" / "deep" / "GEMINI.md").write_text("x")
+    (tmp_path / ".git" / ".agents").mkdir(parents=True)
+    assert remaining_agent_config(tmp_path, ANTIGRAVITY_CONFIG_NAMES) == [
+        "pkg/.agents",
+        "pkg/deep/GEMINI.md",
+    ]
+
+
+def test_an_unreadable_subtree_cannot_be_vouched_for(tmp_path, monkeypatch):
+    def _walk(root, onerror=None):
+        onerror(PermissionError(13, "Permission denied", str(root / "locked")))
+        return iter(())
+
+    monkeypatch.setattr("sidecar.reviewer.checkout.os.walk", _walk)
+    with pytest.raises(CheckoutError, match="could not inspect"):
+        remaining_agent_config(tmp_path, ANTIGRAVITY_CONFIG_NAMES)

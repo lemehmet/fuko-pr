@@ -413,3 +413,35 @@ def checkout_pr_head(
                 shutil.rmtree(dest, ignore_errors=True)
             raise CheckoutError(detail)
     return dest
+
+
+def remaining_agent_config(root: Path, names: tuple[str, ...]) -> list[str]:
+    """List every entry under ``root`` still carrying one of ``names``.
+
+    The check :func:`strip_agent_config` deliberately does not make. That
+    function is best-effort because, for Claude Code, it is a backstop behind a
+    clean working directory. For a harness that loads hooks from the checkout
+    itself the strip is the boundary, and "could not delete" must mean "do not
+    run": a failed ``unlink``, a directory ``rmtree`` gave up on, or a subtree
+    the walk could not read each leave a hook where the CLI will find it.
+
+    Raises :class:`CheckoutError` when part of the tree cannot be read, since
+    an unreadable directory is one whose contents cannot be vouched for.
+    Returned paths are repository-relative. ``.git`` is skipped, as it is by
+    the strip: the CLI discovers customization in workspace folders, not in the
+    object database.
+    """
+
+    def _unreadable(error: OSError) -> None:
+        raise CheckoutError(f"could not inspect the checkout for agent config: {error}")
+
+    wanted = frozenset(names)
+    left: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_unreadable):
+        here = Path(dirpath)
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+        for name in (*dirnames, *filenames):
+            if name in wanted:
+                left.append(str((here / name).relative_to(root)))
+    return sorted(left)
