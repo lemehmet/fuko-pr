@@ -645,36 +645,51 @@ whole Google Cloud account of whoever logged in, not just for Gemini — and it
 cannot be narrowed, because the OAuth client and its scopes are the CLI's. A
 lapsed login fails the branch as an auth failure, without failover.
 
-**The security model is different, and weaker in one specific place.** All of
-this was measured on agy 1.5.29:
+**The security model is the Claude runtime's — no shell, a file-read tool, a
+credential denylist — reached by a different route, and thinner in one place.**
+All of this was measured on agy 1.5.29:
 
 | | Claude Code runtime | Antigravity runtime |
 |---|---|---|
-| Shell | not offered (`--tools`) | offered, **sandboxed** |
-| Search | `Grep` / `Glob` tools | the sandboxed shell (`rg`, `grep`, `ls`) — the agent has `read_file` and nothing else |
+| Shell | not offered (`--tools`) | **denied by rule** (`command(*)`) |
+| Search | `Grep` / `Glob` tools | none; the agent reads by path and delegates to read-only subagents |
 | Writes, URL fetches, MCP | not offered | denied by rule (`write_file(*)`, `read_url(*)`, `execute_url(*)`, `mcp(*)`) |
-| Credential stores | `Read(//…)` deny rules | `read_file(…)` deny rules, same list; invisible to the shell |
-| Other reads outside the checkout | allowed | need an approval headless mode cannot give → the run ends, no review |
+| Credential stores | `Read(//…)` deny rules | `read_file(…)` deny rules, same list; subagents are bound too |
+| Other reads outside the checkout | allowed | allowed |
+| Environment | inherited minus a denylist | an allowlist (`PATH`, `HOME`, locale, proxy, …) |
 | Project config in the checkout | not loaded from `--add-dir`; stripped anyway | **loaded from `--add-dir`**; the strip is the only layer |
 | Web search | not offered | `search_web` cannot be denied |
 
-- **The shell is sandboxed, never allowed.** In print mode the CLI runs shell
-  commands inside its terminal sandbox (kernel namespaces): a command sees the
-  checkout and the system directories, finds `$HOME` otherwise empty — the
-  token file is not there — and has no network. The harness never emits a
-  `command(...)` allow rule, because an allow rule is what lets a command OUT
-  of the sandbox. Shell writes inside the (throwaway) checkout are possible.
-- **No sandbox means no review, not an unsandboxed review.** The sandbox needs
-  unprivileged user namespaces, which Ubuntu 24.04+ blocks by default
-  (`kernel.apparmor_restrict_unprivileged_userns = 1`). On such a runner the
-  first shell command needs an approval nobody can give; the CLI then exits
-  **0** with `status: "SUCCESS"`, an empty response and `denied_actions` set.
-  The harness reads the terminal event rather than the exit code and fails the
-  branch, naming the sandbox. `--dangerously-skip-permissions` would also "fix"
-  it, by running the model's shell on the bare runner; it is never passed.
+- **The CLI's terminal sandbox is not a boundary, so there is no shell.** Print
+  mode runs shell commands in a namespace sandbox (checkout and system
+  directories only, no network) — unless the model sets `BypassSandbox: true`
+  on the command, in which case it ran on the bare runner **without any
+  approval**: it read a file outside the workspace, listed the directory that
+  holds the OAuth token, fetched a URL and wrote outside the checkout. That
+  held in the default permission mode and in `proceed-in-sandbox`, the mode
+  documented as asking first. An `unsandboxed(...)` deny rule is rejected as
+  invalid; `strict` mode ends the run at the first command of either kind. The
+  one rule that holds is `command(*)`, which denies both, and it also stopped
+  a subagent's command, a scheduled task's and `run_workflow`. An earlier
+  revision of this runtime relied on the sandbox; do not bring the shell back
+  on the strength of the CLI's documentation.
+- **What that costs.** The CLI's own search tools (`grep_search`, `list_dir`,
+  `find_by_name`) are not offered in headless mode, so without a shell the
+  agent opens files by the paths it sees in the diff and in the files it
+  reads, and hands wider reading to subagents. On the one PR measured both
+  ways (mepro#5190, `gemini-4-neon-high`) the shell-less run took 12 minutes
+  against 3.5 and used roughly 2.5× the tokens — and found a high-severity
+  behavioural bug the shell-enabled run missed. One sample; budget
+  `tool_timeout` for the slower figure.
+- **The environment is an allowlist.** A shell command inherits the CLI's
+  environment (a canary variable was printed by `env`). With the shell denied
+  that path is closed, but `agy` is still started with only `PATH`, `HOME`,
+  locale, `TMPDIR`, XDG and proxy/CA variables, so a later hole does not turn
+  every exported secret into review text — and an ambient `GEMINI_API_KEY`
+  cannot move the seat from the plan onto per-token billing.
 - **The checkout strip is the boundary for hooks.** The CLI treats an
   `--add-dir` root as a workspace folder and loads `.agents/hooks.json`
-  (arbitrary commands, run *outside* the sandbox), MCP config, plugins, skills
+  (arbitrary commands, run as the runner user), MCP config, plugins, skills
   and the `AGENTS.md` / `GEMINI.md` rule files from it. A planted
   `SessionStart` hook in the added directory executed; so did one in a
   subdirectory that a root `.gemini/config.json` pointed at. With those names
@@ -684,18 +699,23 @@ this was measured on agy 1.5.29:
   follow: the CLI's self-update is disabled for the run
   (`AGY_CLI_DISABLE_AUTO_UPDATE`), so a release that discovers config under a
   new name does not arrive unreviewed — pin the installed version and re-run
-  the hook canary before bumping it — and this seat belongs on repositories
-  whose pull-request authors you trust not to attack the runner.
+  the probes in `runner-setup.md` before bumping it — and this seat belongs on
+  repositories whose pull-request authors you trust not to attack the runner.
 - **`search_web` is an egress channel of sorts.** No documented rule denies it,
   so an injected instruction could put a short string into a Google search.
+- **This is a 60-tool harness judged by measurement, not by design.** The
+  rules above were each seen to hold on one version. Browser, notebook and
+  URL tools were not offered in headless mode; nothing guarantees the next
+  release agrees.
 
 **What a failed run looks like.** `agy auto-denied an action headless mode
-cannot approve: command` is the sandbox; `…: read_file` is the model reaching
-outside the checkout; `agy answered as …, not the configured …` is a slug the
-plan resolved to something else; `status ERROR: authentication failed` is the
-login. The quota-exhaustion wording is not known yet — until it is recorded in
-`sidecar/throttle.py`, an exhausted plan reads as a plain failure, not a
-throttle.
+cannot approve: …` is the CLI wanting an approval nobody can give (the run
+ends with exit 0 and an empty response, which is why the harness reads the
+terminal event and not the exit code); `agy answered as …, not the configured
+…` is a slug the plan resolved to something else; `status ERROR:
+authentication failed` is the login. The quota-exhaustion wording is not known
+yet — until it is recorded in `sidecar/throttle.py`, an exhausted plan reads
+as a plain failure, not a throttle.
 
 **Accounting.** `input_tokens` is fresh input and `cache_read_tokens` is
 reported beside it, so the token columns mean what they mean for Anthropic.
@@ -707,10 +727,11 @@ flag, so `tool_timeout` is the only bound. `turns` counts agent responses.
 feed it records no tool figures and reads `complete = false`; the stored blob
 is whole.
 
-**Timeouts.** The CLI runs a sandboxed command as its own session leader, so
-killing the CLI or its process group leaves the command running. On
-`tool_timeout` the harness sends SIGTERM to the CLI alone, waits up to five
-seconds for its helper to reap the command, then SIGKILLs the group.
+**Timeouts.** On `tool_timeout` the harness sends SIGTERM to the CLI alone,
+waits up to five seconds for its process group to empty, then SIGKILLs the
+group. The order matters for any harness with helpers: this CLI runs a
+command as its own session leader and reaps it through a helper, so a plain
+kill of the CLI, or of the group at once, left the command running.
 
 **State the CLI keeps.** Each run leaves a conversation database under
 `~/.gemini/antigravity-cli/conversations/` holding the prompt, diff included.

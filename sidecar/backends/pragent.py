@@ -90,6 +90,17 @@ class PrAgentBackend:
         sub-issues of ``#<n>`` refs in the PR body and throws on a ref that
         resolves to a PR rather than an issue, and it is irrelevant to a review.
         """
+        if preset.harness != "claude":
+            # A preset that names its own agent runtime has no endpoint and no
+            # key for PR-Agent to call. `backend` defaults to pr-agent, so an
+            # entry that merely forgot `backend = "agentic"` lands here; left
+            # alone it starts the container and dies on an opaque LiteLLM auth
+            # error instead of saying what is wrong.
+            raise ValueError(
+                f"provider '{model.provider}' runs its own agent harness "
+                f"('{preset.harness}') and has no API for the pr-agent backend; "
+                f'set backend = "agentic" on its [[review.models]] entry'
+            )
         model_id = preset.litellm_prefix + model.name
         family = preset.litellm_prefix.rstrip("/").upper()
         env: dict[str, str] = {

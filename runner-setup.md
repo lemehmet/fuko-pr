@@ -47,11 +47,11 @@ A Linux x64 host with:
   exported the same way; they are drained in order (see the README).
 
 - **For an `antigravity` seat only** (Gemini on a Google AI plan): Google's
-  Antigravity CLI, `agy`, on the runner's `PATH`, logged in as the job's user,
-  with its terminal sandbox working. Read the security section of
+  Antigravity CLI, `agy`, on the runner's `PATH` and logged in as the job's
+  user. Read the security section of
   [`docs/agentic-reviewer.md`](docs/agentic-reviewer.md#gemini-on-a-google-ai-plan-antigravity)
-  before provisioning: this runtime gives the model a (sandboxed) shell, and it
-  stores a Google OAuth token scoped to the whole Cloud platform on the runner.
+  before provisioning: the login is a Google OAuth token scoped to the whole
+  Cloud platform, stored as a file on the runner, and it cannot be narrowed.
 
   ```bash
   curl -fsSL https://antigravity.google/cli/install.sh | bash   # -> ~/.local/bin/agy
@@ -59,26 +59,24 @@ A Linux x64 host with:
   agy models       # the slugs an entry may name
   ```
 
-  The sandbox needs unprivileged user namespaces. Ubuntu 24.04 and later block
-  them through AppArmor, and without them every review fails with
-  `agy auto-denied an action headless mode cannot approve: command`. Allow them
-  for this one binary rather than host-wide:
-
-  ```text
-  # /etc/apparmor.d/agy   (then: apparmor_parser -r /etc/apparmor.d/agy)
-  abi <abi/4.0>,
-  include <tunables/global>
-  profile agy /home/*/.local/bin/agy flags=(unconfined) {
-    userns,
-    include if exists <local/agy>
-  }
-  ```
+  Runners that give each agent its own `HOME` need the login in each, or one
+  `~/.gemini` shared by symlink (the CLI refreshes the token in place, so
+  copies drift).
 
   Pin the version: the harness disables the CLI's self-update per run, so it
-  only changes when you reinstall. Before moving to a new version, re-check
-  that a `.agents/hooks.json` planted in an `--add-dir` directory whose
-  `ANTIGRAVITY_CONFIG_NAMES` were removed does not fire — that strip is the
-  only thing between a pull request and a command on this runner.
+  only changes when you reinstall. The isolation rests on behaviour measured
+  on 1.5.29, not on anything the CLI promises, so before moving to a new
+  version re-run these three against it, each with fuko's `--settings`
+  payload and `--add-dir`:
+
+  1. a `run_command` with `BypassSandbox: true` that touches a file outside
+     the checkout — it must come back `Matches user-configured deny rule`,
+     and the file must not exist;
+  2. a `.agents/hooks.json` with a `SessionStart` hook planted in a
+     directory whose `ANTIGRAVITY_CONFIG_NAMES` were then removed — it must
+     not fire (and must fire in the control, with the file left in place);
+  3. `read_file` on a path under a denied directory, from the main agent and
+     from a subagent — both must be refused.
 
 - **For a `codex-proxy` seat only**: an Anthropic-to-Codex translator on the
   runner. ChatGPT/Codex serves no Anthropic-compatible `/v1/messages`, so this

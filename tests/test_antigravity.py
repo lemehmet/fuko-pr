@@ -153,7 +153,7 @@ def test_a_clean_run_is_a_review():
     ("outcome", "needle"),
     [
         (_outcome(saw_result=False), "without a result event"),
-        (_outcome(denied=("command",), text=""), "terminal sandbox is unavailable"),
+        (_outcome(denied=("command",), text=""), "auto-denied an action"),
         (_outcome(denied=("read_file",), text=""), "auto-denied an action"),
         (_outcome(status="ERROR", error="boom"), "status ERROR: boom"),
         (_outcome(status=None), "status unknown"),
@@ -163,11 +163,6 @@ def test_a_clean_run_is_a_review():
 )
 def test_every_non_review_ending_is_named(outcome, needle):
     assert needle in _antigravity_failure(outcome, MODEL)
-
-
-def test_a_read_denial_does_not_blame_the_sandbox():
-    reason = _antigravity_failure(_outcome(denied=("read_file",), text=""), MODEL)
-    assert "sandbox" not in reason
 
 
 def test_agy_login_wordings_classify_as_auth_failures():
@@ -181,15 +176,15 @@ def test_agy_login_wordings_classify_as_auth_failures():
 def test_settings_deny_writes_network_mcp_and_the_credential_stores(tmp_path):
     payload = json.loads(_antigravity_settings({"HOME": str(tmp_path)}))
     deny = payload["permissions"]["deny"]
-    for action in ("write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"):
+    for action in ("command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"):
         assert action in deny
     assert f"read_file({tmp_path}/.gemini)" in deny
     assert f"read_file({tmp_path}/.ssh)" in deny
     assert f"read_file({tmp_path}/.netrc)" in deny
-    # The shell is sandboxed, never allowed out and never denied outright: an
-    # allow rule is what would let a command run on the bare runner.
+    # No shell at all: the CLI's sandbox is the model's to bypass per command,
+    # so nothing is ever allowed and the whole action is denied.
     assert "allow" not in payload["permissions"]
-    assert not any(rule.startswith("command(") for rule in deny)
+    assert [rule for rule in deny if rule.startswith("command(")] == ["command(*)"]
 
 
 def test_settings_skip_a_path_the_rule_grammar_cannot_carry(tmp_path, capsys):
@@ -204,22 +199,26 @@ def test_settings_skip_a_path_the_rule_grammar_cannot_carry(tmp_path, capsys):
 
 # --- the run itself, against a stand-in binary --------------------------------
 
+# Scripted from a file under HOME rather than from variables: the harness hands
+# the CLI an allowlisted environment, so a FAKE_* variable would never arrive.
 _FAKE_AGY = """#!/usr/bin/env python3
 import json, os, sys
 argv = sys.argv[1:]
 sent = sys.stdin.read()
-record = {"argv": argv, "stdin": sent, "cwd": os.getcwd(),
+with open(os.path.join(os.environ["HOME"], "fake-agy.json")) as f:
+    script = json.load(f)
+record = {"argv": argv, "stdin": sent, "cwd": os.getcwd(), "env": dict(os.environ),
           "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")}
-with open(os.environ["FAKE_AGY_RECORD"], "w") as f:
+with open(script["record"], "w") as f:
     json.dump(record, f)
-for line in json.loads(os.environ["FAKE_AGY_FEED"]):
+for line in script["feed"]:
     print(line)
-sys.stderr.write(os.environ.get("FAKE_AGY_STDERR", ""))
-sys.exit(int(os.environ.get("FAKE_AGY_EXIT", "0")))
+sys.stderr.write(script["stderr"])
+sys.exit(script["exit"])
 """
 
 
-def _run(tmp_path, feed, *, stderr="", exit_code=0, timeout=30):
+def _run(tmp_path, feed, *, stderr="", exit_code=0, timeout=30, extra_env=None):
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     binary = bindir / "agy"
@@ -228,14 +227,10 @@ def _run(tmp_path, feed, *, stderr="", exit_code=0, timeout=30):
     record = tmp_path / "record.json"
     cwd = tmp_path / "scratch"
     cwd.mkdir(exist_ok=True)
-    env = {
-        "PATH": f"{bindir}:/usr/bin:/bin",
-        "HOME": str(tmp_path),
-        "FAKE_AGY_RECORD": str(record),
-        "FAKE_AGY_FEED": json.dumps(feed),
-        "FAKE_AGY_STDERR": stderr,
-        "FAKE_AGY_EXIT": str(exit_code),
-    }
+    (tmp_path / "fake-agy.json").write_text(
+        json.dumps({"record": str(record), "feed": feed, "stderr": stderr, "exit": exit_code})
+    )
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path), **(extra_env or {})}
     result = run_antigravity_review(
         "review this <diff>", tmp_path / "repo", cwd=cwd, model=MODEL, env=env, timeout=timeout
     )
@@ -376,6 +371,38 @@ def test_preset_names_the_harness_and_carries_no_key():
     assert preset.harness == HARNESS_ANTIGRAVITY
     assert preset.key_env is None and preset.base_url is None
     assert get_preset("anthropic").harness == "claude"
+
+
+def test_the_cli_starts_with_an_allowlisted_environment(tmp_path):
+    # The CLI's shell inherits the CLI's environment, so whatever reaches agy
+    # is one `printenv` from the posted review. Only the allowlist goes in.
+    _, record = _run(
+        tmp_path,
+        [_event("init", model=MODEL), _result()],
+        extra_env={
+            "DATABASE_URL": "postgres://secret",
+            "SOME_VENDOR_TOKEN": "t0ken",
+            # Would also move the seat off the plan login onto API billing.
+            "GEMINI_API_KEY": "k",
+            "GOOGLE_API_KEY": "k",
+            "LC_ALL": "C.UTF-8",
+            "HTTPS_PROXY": "http://proxy:3128",
+        },
+    )
+    seen = record["env"]
+    for leaked in ("DATABASE_URL", "SOME_VENDOR_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        assert leaked not in seen
+    assert seen["LC_ALL"] == "C.UTF-8" and seen["HTTPS_PROXY"] == "http://proxy:3128"
+    assert seen["HOME"] == str(tmp_path) and "PATH" in seen
+
+
+def test_the_pr_agent_backend_refuses_a_harness_preset():
+    # `backend` defaults to pr-agent; an entry that forgot `backend = "agentic"`
+    # must be told so, not start a container that dies on a LiteLLM auth error.
+    from sidecar.backends.pragent import PrAgentBackend
+
+    with pytest.raises(ValueError, match='backend = "agentic"'):
+        PrAgentBackend().build_env(get_preset("antigravity"), _model(), "", ["review"])
 
 
 def test_build_env_selects_the_harness_on_the_runners_login():

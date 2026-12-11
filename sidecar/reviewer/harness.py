@@ -1141,7 +1141,7 @@ def _drive(
     def _kill() -> None:
         timed_out.set()
         # Ask first, then insist. A harness with a shell tool has descendants,
-        # and the Antigravity CLI runs its sandboxed command as a session
+        # and the Antigravity CLI runs a shell command as a session
         # leader of its own: neither a kill of the child nor of its process
         # group reaches it (measured: a `sleep 600` outlived both, reparented
         # to init). The CLI does reap it when it is TERMINATED rather than
@@ -1202,27 +1202,31 @@ HARNESS_ANTIGRAVITY = "antigravity"
 
 #: Actions denied outright, in the CLI's ``action(target)`` rule grammar.
 #:
-#: There is NO ``command(*)`` here, and that is the design rather than a gap.
-#: The Antigravity agent has one read tool (``read_file``) and searches through
-#: its shell -- there is no Grep or Glob to pin the surface to, so denying the
-#: shell leaves a reviewer that can open files it already knows the names of
-#: and nothing else. What makes the shell acceptable is that print mode runs it
-#: inside the CLI's terminal SANDBOX (kernel namespaces): verified on agy
-#: 1.5.29, a sandboxed command sees the workspace and the system directories,
-#: finds ``$HOME`` empty apart from the workspace (the OAuth token file is not
-#: there), and has no network (``curl`` cannot resolve a host). With the sandbox
-#: UNAVAILABLE -- Ubuntu's ``kernel.apparmor_restrict_unprivileged_userns=1``
-#: is the usual reason -- a command is not run unsandboxed: it needs an
-#: approval headless mode cannot ask for, and the run ends with an empty
-#: response and ``denied_actions`` set, which :func:`run_antigravity_review`
-#: reports as a failure. So the two states are "sandboxed" and "no review";
-#: there is no third one where the shell runs on the bare runner, unless
-#: someone adds a ``command(...)`` ALLOW rule, which is exactly what must never
-#: appear here (an allow rule is what lets a command out of the sandbox).
+#: ``command(*)`` -- NO SHELL -- is the one that carries the design. The CLI
+#: advertises a terminal sandbox, and print mode turns it on, but the sandbox
+#: is the MODEL'S choice per command: ``run_command`` takes a ``BypassSandbox``
+#: argument, and on agy 1.5.29 a command sent with it set ran on the bare
+#: runner with no approval -- read a file outside the workspace, listed the
+#: directory holding the OAuth token, reached the network and wrote outside
+#: the checkout -- in the default mode AND in ``proceed-in-sandbox``, the mode
+#: documented as asking first. The only rule that distinguishes the two kinds
+#: of command (``unsandboxed(...)``) is rejected as invalid, and ``strict`` mode
+#: fails the run on the first command of either kind. So a shell here is a
+#: shell on the runner for anyone who can get text in front of the model, and
+#: it is denied whole. The same rule was seen stopping a subagent's command, a
+#: scheduled task's and ``run_workflow``.
 #:
-#: A deny rule, unlike a missing approval, is survivable: the model gets a tool
-#: error and carries on (verified for each of these).
+#: What is left is what the Claude runtime has: a file-read tool. The CLI's
+#: ``grep_search`` / ``list_dir`` / ``find_by_name`` are not offered in this
+#: mode, so the agent navigates by path from the diff and delegates wider
+#: reading to its (equally read-only) subagents. That costs wall clock -- the
+#: one measured review took 12 minutes against 3.5 with a shell -- not depth:
+#: it found more.
+#:
+#: A deny rule is survivable where a missing approval is not: the model gets a
+#: tool error and carries on (verified for each of these).
 ANTIGRAVITY_DENIED_ACTIONS = (
+    "command(*)",
     "write_file(*)",
     "read_url(*)",
     "execute_url(*)",
@@ -1234,16 +1238,61 @@ ANTIGRAVITY_DENIED_ACTIONS = (
 _ANTIGRAVITY_RULE_UNSAFE = frozenset("()*,\"'\n\r")
 
 
+#: The only variables the Antigravity CLI is started with (plus ``LC_*``).
+#: An allowlist where the Claude runtime uses a denylist, because this CLI has
+#: a shell tool whose commands inherit the CLI's environment (measured: a
+#: canary variable printed by ``env`` and readable in ``/proc/self/environ``).
+#: The shell is denied (:data:`ANTIGRAVITY_DENIED_ACTIONS`), and this is the
+#: layer under that rule: were it ever to stop holding, anything the workflow
+#: exports that fuko has never heard of -- a database URL, a third-party token
+#: -- would be one ``printenv`` from the posted review. It also keeps an
+#: ambient ``GEMINI_API_KEY`` / ``GOOGLE_API_KEY`` from moving the seat off the
+#: plan login onto per-token billing.
+_ANTIGRAVITY_ENV_ALLOW = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TERM",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        # A runner behind a proxy or a private CA reaches Google through these.
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    }
+)
+
+
+def _antigravity_env(env: dict[str, str]) -> dict[str, str]:
+    """Narrow ``env`` to what the Antigravity CLI needs to start and sign in."""
+    return {k: v for k, v in env.items() if k in _ANTIGRAVITY_ENV_ALLOW or k.startswith("LC_")}
+
+
 def _antigravity_settings(env: dict[str, str]) -> str:
     """Build the per-session ``--settings`` payload for the Antigravity CLI.
 
     The same credential stores :func:`_permission_settings` denies, spelled as
     ``read_file(<path>)`` -- a path rule there covers a file or, recursively, a
-    directory. These govern the agent's own ``read_file`` tool, which is NOT
-    sandboxed: a read outside the workspace that no rule names needs an
-    approval and ends the run (fail-closed), while a denied one comes back to
-    the model as a tool error. Shell commands never see these paths in the
-    first place (:data:`ANTIGRAVITY_DENIED_ACTIONS`).
+    directory, and binds subagents as well as the main agent. As with the
+    Claude runtime this is a denylist, not a jail: a read outside the checkout
+    that no rule names went through (an earlier run of the same read needed an
+    approval and ended the run instead; plan for the permissive answer). A
+    denied read comes back to the model as a tool error.
 
     A path the rule grammar cannot carry is skipped and announced, never
     rewritten into a rule for some other directory.
@@ -1381,13 +1430,7 @@ def _antigravity_failure(outcome: _AntigravityOutcome, model: str) -> str | None
         return "the agy event feed ended without a result event"
     if outcome.denied:
         actions = ", ".join(dict.fromkeys(outcome.denied))
-        hint = (
-            " -- the terminal sandbox is unavailable on this runner (unprivileged "
-            "user namespaces; see the agy CLI log), so shell commands cannot run"
-            if "command" in outcome.denied
-            else ""
-        )
-        return f"agy auto-denied an action headless mode cannot approve: {actions}{hint}"
+        return f"agy auto-denied an action headless mode cannot approve: {actions}"
     if outcome.status != "SUCCESS":
         return f"agy ended with status {outcome.status or 'unknown'}: {outcome.error}".rstrip(": ")
     if outcome.model is not None and outcome.model != model:
@@ -1420,7 +1463,7 @@ def run_antigravity_review(
 
     * **The checkout has to be stripped first** with
       :data:`sidecar.reviewer.checkout.ANTIGRAVITY_CONFIG_NAMES`. This CLI loads
-      rules, **hooks** (arbitrary commands, run OUTSIDE the sandbox), MCP
+      rules, **hooks** (arbitrary commands, run as the runner user), MCP
       servers and plugins from every workspace folder, and ``--add-dir`` roots
       are workspace folders: verified on agy 1.5.29, a ``SessionStart`` hook in
       the added directory's ``.agents/hooks.json`` executed, and so did one in a
@@ -1430,11 +1473,10 @@ def run_antigravity_review(
       is the ONLY layer on this vector -- which is also why the CLI's
       self-update is disabled here: a release that discovers config under a new
       name must not arrive unreviewed.
-    * **The shell is sandboxed, not absent** --
+    * **There is no shell**, because the CLI's sandbox is not a boundary --
       :data:`ANTIGRAVITY_DENIED_ACTIONS`.
-    * ``search_web`` cannot be denied by any rule this CLI documents, so a
-      sandboxed-away network is not a closed one: the model can still put a
-      short string into a Google search.
+    * ``search_web`` cannot be denied by any rule this CLI documents: the
+      model can still put a short string into a Google search.
 
     The prompt goes over stdin as one ``stream-json`` user message (``-p``
     takes the prompt on argv, where a diff does not fit), and closing stdin is
@@ -1459,12 +1501,13 @@ def run_antigravity_review(
         str(repo_dir),
         "--settings",
         _antigravity_settings(env),
-        # Print mode turns the terminal sandbox on by itself; said out loud so
-        # the arrangement does not depend on a default.
+        # Not a boundary (see ANTIGRAVITY_DENIED_ACTIONS) and, with the shell
+        # denied, not load-bearing: kept so that a command which somehow ran
+        # would at least start out confined.
         "--sandbox",
         "--disable-slash-commands",
     ]
-    run_env = {**env, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    run_env = {**_antigravity_env(env), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
     start = time.monotonic()
 
     def _emit(turn: int, tool: str, arg: str) -> None:

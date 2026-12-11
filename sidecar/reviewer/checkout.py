@@ -194,7 +194,7 @@ AGENT_CONFIG_ROOT_PATHS = (".cursor", ".github/copilot-instructions.md")
 #: Unlike the ``.claude`` strip this is not defense in depth -- it is the only
 #: defense. ``agy`` treats an ``--add-dir`` root as a workspace folder and loads
 #: customization from it: ``.agents/hooks.json`` (arbitrary commands, run
-#: outside the sandbox), ``.agents/mcp_config.json``, plugins, skills, custom
+#: as the runner user), ``.agents/mcp_config.json``, plugins, skills, custom
 #: agents, and the ``AGENTS.md`` / ``GEMINI.md`` rule files; ``.agent``,
 #: ``_agents`` and ``_agent`` are legacy spellings of the same folder. A root
 #: ``.gemini/config.json`` can redirect discovery into ANY subdirectory
