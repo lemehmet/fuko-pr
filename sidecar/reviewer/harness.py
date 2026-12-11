@@ -48,6 +48,7 @@ contributor's pull request:
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
@@ -1049,6 +1050,58 @@ def _tee(lines, transcript: Transcript):
 #: How long a timed-out harness gets to clean up after SIGTERM before SIGKILL.
 _KILL_GRACE_SECONDS = 5
 
+#: Harness processes currently running under :func:`_drive`. Each is the
+#: leader of its own session (that is what lets a timeout take its whole
+#: group), which also means a signal aimed at THIS process's group no longer
+#: reaches it: a cancelled job would leave the CLI running against the plan's
+#: quota with the prompt in hand. So this process forwards its own end --
+#: :func:`_reap_live_harnesses` at exit, and on SIGTERM.
+_LIVE_HARNESSES: set[subprocess.Popen] = set()
+_LIVE_HARNESSES_LOCK = threading.Lock()
+_termination_forwarded = False
+
+
+def _reap_live_harnesses() -> None:
+    """SIGKILL the process group of every harness still running."""
+    with _LIVE_HARNESSES_LOCK:
+        live = list(_LIVE_HARNESSES)
+    for proc in live:
+        _signal_group(proc, signal.SIGKILL)
+
+
+def _on_sigterm(signum: int, frame: object) -> None:
+    """Take the harnesses down, then die of the signal as if unhandled."""
+    _reap_live_harnesses()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _forward_termination() -> None:
+    """Arrange, once, for this process's end to reach its harness sessions.
+
+    ``atexit`` covers a normal exit and a ``KeyboardInterrupt``; SIGTERM -- how
+    a CI runner cancels a job -- skips ``atexit`` by default, so it gets a
+    handler, but only where none is installed (an embedding application's own
+    handler is not this module's to replace) and only from the main thread,
+    the one place Python lets a handler be set. A SIGKILL or an OOM kill
+    cannot be forwarded by anyone; on a GitHub Actions runner the job's
+    ``RUNNER_TRACKING_ID`` is what finds the orphan then, which is why every
+    harness is started with it.
+    """
+    global _termination_forwarded
+    with _LIVE_HARNESSES_LOCK:
+        if _termination_forwarded:
+            return
+        _termination_forwarded = True
+    atexit.register(_reap_live_harnesses)
+    if threading.current_thread() is not threading.main_thread():
+        return
+    try:
+        if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        pass  # no signals here (an embedded interpreter); atexit still stands
+
 
 def _group_alive(proc: subprocess.Popen) -> bool:
     """Whether any process is left in ``proc``'s process group."""
@@ -1136,6 +1189,9 @@ def _drive(
         # module's path handling.
         start_new_session=True,
     )
+    _forward_termination()
+    with _LIVE_HARNESSES_LOCK:
+        _LIVE_HARNESSES.add(proc)
     timed_out = threading.Event()
 
     def _kill() -> None:
@@ -1192,6 +1248,8 @@ def _drive(
         raise
     finally:
         timer.cancel()
+        with _LIVE_HARNESSES_LOCK:
+            _LIVE_HARNESSES.discard(proc)
         # Closed here rather than only by the caller: the feed is over the
         # moment the fold returns, on the kill path as much as the clean one.
         # `close()` is idempotent, so the driver's own `finally` -- which also
@@ -1281,6 +1339,11 @@ _ANTIGRAVITY_ENV_ALLOW = frozenset(
         "no_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        # Not a secret, and load-bearing: the GitHub Actions runner finds a
+        # finished job's leftover processes by this variable. The CLI runs in
+        # its own session, so without it nothing would reap one that outlived
+        # a killed sidecar.
+        "RUNNER_TRACKING_ID",
     }
 )
 

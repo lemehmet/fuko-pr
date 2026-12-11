@@ -390,6 +390,7 @@ def test_the_cli_starts_with_an_allowlisted_environment(tmp_path):
             "GOOGLE_API_KEY": "k",
             "LC_ALL": "C.UTF-8",
             "HTTPS_PROXY": "http://proxy:3128",
+            "RUNNER_TRACKING_ID": "github_abc",
         },
     )
     seen = record["env"]
@@ -397,6 +398,8 @@ def test_the_cli_starts_with_an_allowlisted_environment(tmp_path):
         assert leaked not in seen
     assert seen["LC_ALL"] == "C.UTF-8" and seen["HTTPS_PROXY"] == "http://proxy:3128"
     assert seen["HOME"] == str(tmp_path) and "PATH" in seen
+    # What lets the Actions runner reap a CLI that outlived a killed sidecar.
+    assert seen["RUNNER_TRACKING_ID"] == "github_abc"
 
 
 def test_the_pr_agent_backend_refuses_a_harness_preset():
@@ -573,3 +576,60 @@ def test_an_unreadable_subtree_cannot_be_vouched_for(tmp_path, monkeypatch):
     monkeypatch.setattr("sidecar.reviewer.checkout.os.walk", _walk)
     with pytest.raises(CheckoutError, match="could not inspect"):
         remaining_agent_config(tmp_path, ANTIGRAVITY_CONFIG_NAMES)
+
+
+_SIGTERM_SCRIPT = """
+import sys, threading
+from pathlib import Path
+from sidecar.reviewer import harness
+
+def run():
+    harness._drive([sys.argv[1]], prompt="p", cwd=Path(sys.argv[2]),
+                   env={"PATH": "/usr/bin:/bin"}, timeout=60, emit=lambda *a: None)
+
+# _drive is first entered on the main thread in production; do the same here so
+# the SIGTERM handler can be installed, then block like a real round does.
+harness._forward_termination()
+t = threading.Thread(target=run, daemon=True)
+t.start()
+print("ready", flush=True)
+t.join()
+"""
+
+
+def test_a_terminated_sidecar_takes_its_harness_down(tmp_path):
+    # The CLI is its own session leader, so the SIGTERM a cancelled job sends
+    # to the sidecar would not reach it; the sidecar has to pass it on.
+    import signal
+    import subprocess
+    import sys
+
+    binary = tmp_path / "agy"
+    pidfile = tmp_path / "pid"
+    binary.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 60\n")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    sidecar = subprocess.Popen(
+        [sys.executable, "-c", _SIGTERM_SCRIPT, str(binary), str(tmp_path)],
+        stdout=subprocess.PIPE,
+        text=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    try:
+        assert sidecar.stdout.readline().strip() == "ready"
+        deadline = time.monotonic() + 10
+        while not pidfile.exists() or not pidfile.read_text().strip():
+            assert time.monotonic() < deadline, "the fake CLI never started"
+            time.sleep(0.05)
+        pid = int(pidfile.read_text())
+        sidecar.send_signal(signal.SIGTERM)
+        assert sidecar.wait(timeout=10) == -signal.SIGTERM
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            assert time.monotonic() < deadline, "the harness outlived its sidecar"
+            time.sleep(0.05)
+    finally:
+        sidecar.kill()
