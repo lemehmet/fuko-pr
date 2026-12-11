@@ -54,6 +54,7 @@ import os
 import posixpath
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -1045,6 +1046,32 @@ def _tee(lines, transcript: Transcript):
         yield raw
 
 
+#: How long a timed-out harness gets to clean up after SIGTERM before SIGKILL.
+_KILL_GRACE_SECONDS = 5
+
+
+def _group_alive(proc: subprocess.Popen) -> bool:
+    """Whether any process is left in ``proc``'s process group."""
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # it exists; we just may not signal it
+    return True
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    """Send ``sig`` to ``proc``'s process group, falling back to the child alone."""
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass  # already gone
+
+
 def _drive(
     cmd: list[str],
     *,
@@ -1104,12 +1131,38 @@ def _drive(
         errors="replace",
         cwd=str(cwd),
         env=env,
+        # Its own session, so the timeout can take the whole process GROUP
+        # (see `_kill`). POSIX-only by construction, like the rest of this
+        # module's path handling.
+        start_new_session=True,
     )
     timed_out = threading.Event()
 
     def _kill() -> None:
         timed_out.set()
-        proc.kill()
+        # Ask first, then insist. A harness with a shell tool has descendants,
+        # and the Antigravity CLI runs its sandboxed command as a session
+        # leader of its own: neither a kill of the child nor of its process
+        # group reaches it (measured: a `sleep 600` outlived both, reparented
+        # to init). The CLI does reap it when it is TERMINATED rather than
+        # killed -- and only when the CLI ALONE is: SIGTERM to the whole group
+        # takes down the helper it reaps through, and the command survives
+        # again. So: SIGTERM to the child, a short grace, SIGKILL to the group.
+        try:
+            proc.terminate()
+        except OSError:
+            pass  # already gone
+        # Wait for the GROUP to empty, not just the child: the CLI exits at once
+        # and leaves the reaping to a helper, so a SIGKILL timed off the child's
+        # exit lands on that helper mid-cleanup (measured -- the command
+        # survived a third time).
+        deadline = time.monotonic() + _KILL_GRACE_SECONDS
+        while time.monotonic() < deadline and _group_alive(proc):
+            time.sleep(0.1)
+        # Unconditional: a descendant that ignored SIGTERM may still hold the
+        # stdout pipe, which would keep the fold -- and this run -- alive past
+        # its deadline. A group that is already gone is not an error.
+        _signal_group(proc, signal.SIGKILL)
 
     timer = threading.Timer(timeout, _kill)
     timer.start()

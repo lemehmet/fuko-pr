@@ -702,6 +702,16 @@ reported beside it, so the token columns mean what they mean for Anthropic.
 There is no dollar cost (a plan has none) and no turn cap — the CLI has no such
 flag, so `tool_timeout` is the only bound. `turns` counts agent responses.
 
+**Transcripts** are captured raw, scrubbed like any other. The per-tool index
+(`review_transcripts`) is derived from Claude Code's event shapes, so for this
+feed it records no tool figures and reads `complete = false`; the stored blob
+is whole.
+
+**Timeouts.** The CLI runs a sandboxed command as its own session leader, so
+killing the CLI or its process group leaves the command running. On
+`tool_timeout` the harness sends SIGTERM to the CLI alone, waits up to five
+seconds for its helper to reap the command, then SIGKILLs the group.
+
 **State the CLI keeps.** Each run leaves a conversation database under
 `~/.gemini/antigravity-cli/conversations/` holding the prompt, diff included.
 Prune it with the rest of the runner's scratch (`agy conversations clean`).

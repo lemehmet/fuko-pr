@@ -2,6 +2,7 @@
 
 import json
 import stat
+import time
 from pathlib import Path
 
 import pytest
@@ -296,10 +297,11 @@ def test_run_times_out_as_throttle_class(tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     binary = bindir / "agy"
-    binary.write_text("#!/bin/sh\nexec sleep 30\n")
+    binary.write_text("#!/bin/sh\nsleep 30\necho late\n")
     binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
     cwd = tmp_path / "scratch"
     cwd.mkdir()
+    started = time.monotonic()
     result = run_antigravity_review(
         "p",
         tmp_path / "repo",
@@ -310,6 +312,9 @@ def test_run_times_out_as_throttle_class(tmp_path):
     )
     assert result.timed_out and result.returncode == TIMEOUT_RETURNCODE
     assert "timed out" in result.stderr
+    # The shell's `sleep` child held the stdout pipe; returning this fast means
+    # the whole process group was killed, not just the CLI.
+    assert time.monotonic() - started < 15
 
 
 def test_run_without_the_binary_says_so(tmp_path):
