@@ -27,6 +27,7 @@ import httpx
 
 from .backends import get_backend
 from .backends.base import ENV_SEAT, InvokeResult, PRRef
+from .reviewer.harness import forward_termination
 from .fukoconfig import (
     DEFAULT_CONFIG_PATH,
     FukoConfig,
@@ -1794,6 +1795,10 @@ def review(pr_url: str, config_path: str = DEFAULT_CONFIG_PATH) -> InvokeResult:
     remembered. At the end of every run the current reviewer states are observed
     and persisted for the next round (:func:`_observe_reviewer_health`).
     """
+    # From here, on the main thread: the branches below run on pool threads,
+    # which cannot install the SIGTERM handler that takes a cancelled job's
+    # harness processes down with it.
+    forward_termination()
     cfg: FukoConfig = load_config(config_path)
     pr = parse_pr_url(pr_url)
     token = os.environ.get("GITHUB_TOKEN", "")

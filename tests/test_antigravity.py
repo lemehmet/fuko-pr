@@ -587,11 +587,14 @@ def run():
     harness._drive([sys.argv[1]], prompt="p", cwd=Path(sys.argv[2]),
                    env={"PATH": "/usr/bin:/bin"}, timeout=60, emit=lambda *a: None)
 
-# _drive is first entered on the main thread in production; do the same here so
-# the SIGTERM handler can be installed, then block like a real round does.
-harness._forward_termination()
+# A concurrent round, in the order production has it: a pool thread reaches
+# _drive (and forward_termination) FIRST, and only then does the main thread
+# make the call `fuko review` makes -- which must still install the handler.
 t = threading.Thread(target=run, daemon=True)
 t.start()
+while not harness._LIVE_HARNESSES:
+    pass
+harness.forward_termination()
 print("ready", flush=True)
 t.join()
 """
@@ -633,3 +636,16 @@ def test_a_terminated_sidecar_takes_its_harness_down(tmp_path):
             time.sleep(0.05)
     finally:
         sidecar.kill()
+
+
+def test_a_symlinked_login_directory_is_denied_at_both_paths(tmp_path):
+    # Runners that give every agent its own HOME share one login by symlink;
+    # the token's real path must be denied too, since an unlisted read passes.
+    shared = tmp_path / "shared" / ".gemini"
+    shared.mkdir(parents=True)
+    home = tmp_path / "runner-1"
+    home.mkdir()
+    (home / ".gemini").symlink_to(shared)
+    deny = json.loads(_antigravity_settings({"HOME": str(home)}))["permissions"]["deny"]
+    assert f"read_file({home}/.gemini)" in deny
+    assert f"read_file({shared.resolve()})" in deny

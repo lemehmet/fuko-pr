@@ -1057,8 +1057,11 @@ _KILL_GRACE_SECONDS = 5
 #: quota with the prompt in hand. So this process forwards its own end --
 #: :func:`_reap_live_harnesses` at exit, and on SIGTERM.
 _LIVE_HARNESSES: set[subprocess.Popen] = set()
-_LIVE_HARNESSES_LOCK = threading.Lock()
-_termination_forwarded = False
+# Re-entrant: the SIGTERM handler runs on the main thread between two
+# bytecodes, possibly while that same thread holds this lock in `_drive`.
+_LIVE_HARNESSES_LOCK = threading.RLock()
+_exit_hook_registered = False
+_sigterm_hook_installed = False
 
 
 def _reap_live_harnesses() -> None:
@@ -1076,26 +1079,35 @@ def _on_sigterm(signum: int, frame: object) -> None:
     os.kill(os.getpid(), signum)
 
 
-def _forward_termination() -> None:
-    """Arrange, once, for this process's end to reach its harness sessions.
+def forward_termination() -> None:
+    """Arrange for this process's end to reach its harness sessions.
 
     ``atexit`` covers a normal exit and a ``KeyboardInterrupt``; SIGTERM -- how
     a CI runner cancels a job -- skips ``atexit`` by default, so it gets a
     handler, but only where none is installed (an embedding application's own
     handler is not this module's to replace) and only from the main thread,
-    the one place Python lets a handler be set. A SIGKILL or an OOM kill
-    cannot be forwarded by anyone; on a GitHub Actions runner the job's
-    ``RUNNER_TRACKING_ID`` is what finds the orphan then, which is why every
-    harness is started with it.
+    the one place Python lets a handler be set.
+
+    That last condition is why ``fuko review`` calls this itself before it
+    starts any branch: a concurrent round enters :func:`_drive` on pool
+    threads, where the handler cannot be installed. :func:`_drive` calls it
+    too, for the exit hook and for callers that never went through the runner;
+    an off-main call does not use up the main thread's chance.
+
+    A SIGKILL or an OOM kill cannot be forwarded by anyone; on a GitHub Actions
+    runner the job's ``RUNNER_TRACKING_ID`` is what finds the orphan then,
+    which is why every harness is started with it.
     """
-    global _termination_forwarded
+    global _exit_hook_registered, _sigterm_hook_installed
     with _LIVE_HARNESSES_LOCK:
-        if _termination_forwarded:
+        if not _exit_hook_registered:
+            _exit_hook_registered = True
+            atexit.register(_reap_live_harnesses)
+        if _sigterm_hook_installed:
             return
-        _termination_forwarded = True
-    atexit.register(_reap_live_harnesses)
-    if threading.current_thread() is not threading.main_thread():
-        return
+        if threading.current_thread() is not threading.main_thread():
+            return
+        _sigterm_hook_installed = True
     try:
         if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
             signal.signal(signal.SIGTERM, _on_sigterm)
@@ -1189,7 +1201,7 @@ def _drive(
         # module's path handling.
         start_new_session=True,
     )
-    _forward_termination()
+    forward_termination()
     with _LIVE_HARNESSES_LOCK:
         _LIVE_HARNESSES.add(proc)
     timed_out = threading.Event()

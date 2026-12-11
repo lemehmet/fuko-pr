@@ -622,8 +622,7 @@ prompt, the same JSON contract and the same posting path.
 [[review.models]]
 provider = "antigravity"
 name = "gemini-4-neon-high"   # exactly as `agy models` prints it, effort included
-max_context = 1000000
-backend = "agentic"
+backend = "agentic"           # no max_context: the CLI manages its own window
 role = "trial"
 token_env = "FUKO_GITHUB_TOKEN_BASIL"
 ```
@@ -636,6 +635,12 @@ prohibited, while running the unmodified CLI headless, as a tool called from
 another harness, is permitted. The `codex-proxy` shape is therefore exactly
 what must not be built for Gemini. (The Gemini *API* — an AI Studio key,
 billed per token — is a different product and not what this preset reaches.)
+
+**Log in last.** Every agentic seat on the runner can read files outside its
+checkout, and it is this release that adds `~/.gemini` to the credential
+denylist of the Claude runtime. Move every repository whose reviews run on
+that runner (as that user) to this release *before* `agy login` puts a token
+there.
 
 **Authentication** is the runner's own `agy login` session, a token file under
 `~/.gemini/antigravity-cli/`. There is no key and no `auth` choice: the entry
@@ -726,6 +731,12 @@ flag, so `tool_timeout` is the only bound. `turns` counts agent responses.
 (`review_transcripts`) is derived from Claude Code's event shapes, so for this
 feed it records no tool figures and reads `complete = false`; the stored blob
 is whole.
+
+**Cancellation.** Each harness runs in its own session, so a signal to the
+runner's process group does not reach it. `fuko review` forwards its own end
+instead: harness process groups are killed at exit and on SIGTERM, and the
+CLI keeps `RUNNER_TRACKING_ID` so a GitHub Actions runner can reap what a
+SIGKILL leaves behind.
 
 **Timeouts.** On `tool_timeout` the harness sends SIGTERM to the CLI alone,
 waits up to five seconds for its process group to empty, then SIGKILLs the
