@@ -46,6 +46,42 @@ A Linux x64 host with:
   same preset go in numbered siblings (`QWEN_TOKEN_PLAN_KEY_2`, `_3`, …), each
   exported the same way; they are drained in order (see the README).
 
+- **For an `antigravity` seat only** (Gemini on a Google AI plan): Google's
+  Antigravity CLI, `agy`, on the runner's `PATH` and logged in as the job's
+  user. Read the security section of
+  [`docs/agentic-reviewer.md`](docs/agentic-reviewer.md#gemini-on-a-google-ai-plan-antigravity)
+  before provisioning: the login is a Google OAuth token scoped to the whole
+  Cloud platform, stored as a file on the runner, and it cannot be narrowed.
+
+  ```bash
+  curl -fsSL https://antigravity.google/cli/install.sh | bash   # -> ~/.local/bin/agy
+  agy login        # prints a URL; sign in elsewhere, paste the code back
+  agy models       # the slugs an entry may name
+  ```
+
+  Runners that give each agent its own `HOME` under one Unix user should
+  share ONE `~/.gemini` by symlink, not log in per home: a seat denies its
+  own login directory and that directory's real path, so a shared target is
+  covered and a sibling home's separate login is not. And the denylist only
+  binds fuko's reviewers — any other job running as that user (CI that runs
+  pull-request code, for one) reads the token like any file. Prefer a runner
+  identity that runs nothing but reviews.
+
+  Pin the version: the harness disables the CLI's self-update per run, so it
+  only changes when you reinstall. The isolation rests on behaviour measured
+  on 1.5.29, not on anything the CLI promises, so before moving to a new
+  version re-run these three against it, each with fuko's `--settings`
+  payload and `--add-dir`:
+
+  1. a `run_command` with `BypassSandbox: true` that touches a file outside
+     the checkout — it must come back `Matches user-configured deny rule`,
+     and the file must not exist;
+  2. a `.agents/hooks.json` with a `SessionStart` hook planted in a
+     directory whose `ANTIGRAVITY_CONFIG_NAMES` were then removed — it must
+     not fire (and must fire in the control, with the file left in place);
+  3. `read_file` on a path under a denied directory, from the main agent and
+     from a subagent — both must be refused.
+
 - **For a `codex-proxy` seat only**: an Anthropic-to-Codex translator on the
   runner. ChatGPT/Codex serves no Anthropic-compatible `/v1/messages`, so this
   preset is not a base-URL swap like the other gateways — the harness speaks

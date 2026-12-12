@@ -2,11 +2,12 @@
 
 A harness takes a prepared prompt plus the checkout to review and returns the
 agent's final text; :func:`sidecar.reviewer.prompt.parse_review` turns that into
-structured findings. The first (and currently only) harness drives headless
-Claude Code (``claude -p``), which must be installed on the runner. Other
-runtimes -- e.g. an OSS agentic harness fronting non-Anthropic models --
-implement the same ``run_review`` signature and slot in without touching the
-strategy or the driver.
+structured findings. The first harness drives headless Claude Code
+(``claude -p``), which must be installed on the runner; the second drives
+Google's Antigravity CLI (``agy``) for Gemini models on a Google AI plan (see
+:func:`run_antigravity_review`, whose isolation story is DIFFERENT from the one
+below and is told there). Other runtimes implement the same ``run_review``
+shape and slot in without touching the strategy or the driver.
 
 Two isolation properties are load-bearing, because the checkout is an untrusted
 contributor's pull request:
@@ -185,6 +186,12 @@ SENSITIVE_HOME_DIRS = (
     # holds it -- the proxy substitutes it downstream -- so `/proc/self/environ`
     # is not the channel, the filesystem is.
     ".config/claude-code-proxy",
+    # The Antigravity CLI keeps its Google OAuth token -- scoped to the whole
+    # Google Cloud platform, not just Gemini -- in a plain 0600 file under
+    # here (`antigravity-cli/antigravity-oauth-token`; verified on agy 1.5.29,
+    # which uses no keyring on a headless box). Denied for EVERY harness: a
+    # Claude seat on the same runner can read it as easily as the Gemini one.
+    ".gemini",
     ".docker",
     ".kube",
 )
@@ -373,35 +380,13 @@ def _canonical_twin(path: str, declared_as: str) -> str | None:
     return resolved.rstrip("/")
 
 
-def _permission_settings(env: dict[str, str]) -> str:
-    """Build the ``--settings`` payload: hooks off, credential stores unreadable.
+def _deny_candidates(env: dict[str, str]) -> list[tuple[str, bool]]:
+    """Every path the reviewer must not read, as ``(path, is_directory)``.
 
-    Paths use Claude Code's absolute-rule spelling ``Read(//abs/path/**)`` (a
-    leading ``//``), which is what actually matches an absolute path -- a
-    single-slash rule silently fails to match and the read goes through.
-
-    Only POSIX-absolute roots produce rules. A Windows-shaped home
-    (a ``C:`` drive path) would otherwise render as ``Read(/C:/Users/...)``,
-    which is not the verified spelling and would silently match nothing -- a
-    denylist that looks present and protects nothing is worse than none at all.
-    Such a root is skipped and announced on stderr instead, so the operator
-    learns the credential denylist is not in force on that runner rather than
-    discovering it from a leaked review.
-
-    The same holds for a root this syntax cannot carry at all: a ``HOME`` or
-    config dir holding a backslash on POSIX, or a config dir that IS the
-    filesystem root. Neither is rewritten into a rule for some other directory;
-    each is refused and announced (#271). A ``HOME`` of ``/`` is not in that
-    set -- its stores are ``/.claude``, ``/.ssh``, ..., which are ordinary
-    absolute paths and get ordinary rules.
-
-    Every path rule is matched against the path the agent SPELLS, so a store
-    reachable under two names needs two rules: each HOME-derived store and each
-    config dir is denied under its declared spelling AND its canonical one
-    (#286), the way the operator-declared paths already were. A symlinked
-    ``HOME``, a symlinked ``~/.ssh`` under a real one, and a ``HOME`` of ``/.``
-    all read the same to the kernel and differently to a rule; the resolved
-    spelling goes through the same representability check as the declared one.
+    The harness-independent half of the read denylist: which stores exist is a
+    fact about the runner, how a rule is spelled is a fact about the CLI. See
+    :func:`_permission_settings` for why each store appears under both its
+    declared and its canonical spelling.
     """
     candidates: list[tuple[str, bool]] = []  # (path, is_directory)
     home_key = "HOME" if env.get("HOME") else "USERPROFILE"
@@ -513,6 +498,40 @@ def _permission_settings(env: dict[str, str]) -> str:
     # Unconditional: these do not depend on HOME, and on a runner without one
     # they are the only rules that remain.
     candidates += [(d, True) for d in SENSITIVE_SYSTEM_DIRS]
+    return candidates
+
+
+def _permission_settings(env: dict[str, str]) -> str:
+    """Build the ``--settings`` payload: hooks off, credential stores unreadable.
+
+    Paths use Claude Code's absolute-rule spelling ``Read(//abs/path/**)`` (a
+    leading ``//``), which is what actually matches an absolute path -- a
+    single-slash rule silently fails to match and the read goes through.
+
+    Only POSIX-absolute roots produce rules. A Windows-shaped home
+    (a ``C:`` drive path) would otherwise render as ``Read(/C:/Users/...)``,
+    which is not the verified spelling and would silently match nothing -- a
+    denylist that looks present and protects nothing is worse than none at all.
+    Such a root is skipped and announced on stderr instead, so the operator
+    learns the credential denylist is not in force on that runner rather than
+    discovering it from a leaked review.
+
+    The same holds for a root this syntax cannot carry at all: a ``HOME`` or
+    config dir holding a backslash on POSIX, or a config dir that IS the
+    filesystem root. Neither is rewritten into a rule for some other directory;
+    each is refused and announced (#271). A ``HOME`` of ``/`` is not in that
+    set -- its stores are ``/.claude``, ``/.ssh``, ..., which are ordinary
+    absolute paths and get ordinary rules.
+
+    Every path rule is matched against the path the agent SPELLS, so a store
+    reachable under two names needs two rules: each HOME-derived store and each
+    config dir is denied under its declared spelling AND its canonical one
+    (#286), the way the operator-declared paths already were. A symlinked
+    ``HOME``, a symlinked ``~/.ssh`` under a real one, and a ``HOME`` of ``/.``
+    all read the same to the kernel and differently to a rule; the resolved
+    spelling goes through the same representability check as the declared one.
+    """
+    candidates = _deny_candidates(env)
 
     # Build the rule from a normalized path rather than by concatenating onto
     # whatever the environment held: POSIX permits a leading `//` with
@@ -577,6 +596,10 @@ DEFAULT_MAX_TURNS = 250
 # burn the whole pool on what is a one-line runner fix.
 _AUTH_FAILURE_RE = re.compile(
     r"not logged in|please run /login|invalid api key|authentication_error|"
+    # The Antigravity CLI's wording for a runner with no (or a lapsed) Google
+    # login: "Authentication required" on stderr, then "authentication failed
+    # or timed out" in the terminal event.
+    r"authentication required|authentication failed|"
     r"\bunauthorized\b|\b401\b",
     re.IGNORECASE,
 )
@@ -1031,8 +1054,12 @@ def _drive(
     timeout: int,
     emit,
     transcript: Transcript | None = None,
+    fold=None,
 ) -> tuple[int, _StreamOutcome, str, bool]:
-    """Run ``cmd`` streaming stdout through :func:`_consume_stream`.
+    """Run ``cmd`` streaming stdout through ``fold`` (:func:`_consume_stream`).
+
+    ``fold(lines, emit)`` is the harness's own event-feed reader; whatever it
+    returns comes back as the outcome. It defaults to the Claude Code one.
 
     With a ``transcript``, the pipe is wrapped in :func:`_tee` on the way to the
     fold; without one it is passed through untouched, so capture that is off
@@ -1047,6 +1074,11 @@ def _drive(
     process outright -- the driver classifies that as throttle-class via
     TIMEOUT_RETURNCODE exactly as the old ``subprocess.run(timeout=...)`` did.
     """
+    # The child stays in this process's session and process group, as it always
+    # has: a cancelled job's signal, or a Ctrl-C, reaches it the way it reaches
+    # this process, with nothing here to forward. That is only sound because
+    # neither harness has a shell: a CLI with descendants would need its own
+    # group to be killed whole, and then its own cancellation path too.
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -1101,8 +1133,15 @@ def _drive(
     stdin_thread.start()
     try:
         stream = proc.stdout if transcript is None else _tee(proc.stdout, transcript)
-        outcome = _consume_stream(stream, emit)
+        outcome = (fold or _consume_stream)(stream, emit)
         proc.wait()
+    except BaseException:
+        # A fold that raises (or a Ctrl-C) must not leave the harness running:
+        # the caller deletes the checkout on its way out, and the timer that
+        # would eventually have killed the child is cancelled just below.
+        proc.kill()
+        proc.wait()
+        raise
     finally:
         timer.cancel()
         # Closed here rather than only by the caller: the feed is over the
@@ -1113,3 +1152,426 @@ def _drive(
             transcript.close()
     stderr_thread.join(timeout=5)
     return proc.returncode, outcome, "".join(stderr_chunks), timed_out.is_set()
+
+
+# --- Antigravity CLI (``agy``) ------------------------------------------------
+
+#: ``ProviderPreset.harness`` value selecting :func:`run_antigravity_review`.
+HARNESS_ANTIGRAVITY = "antigravity"
+
+#: Actions denied outright, in the CLI's ``action(target)`` rule grammar.
+#:
+#: ``command(*)`` -- NO SHELL -- is the one that carries the design. The CLI
+#: advertises a terminal sandbox, and print mode turns it on, but the sandbox
+#: is the MODEL'S choice per command: ``run_command`` takes a ``BypassSandbox``
+#: argument, and on agy 1.5.29 a command sent with it set ran on the bare
+#: runner with no approval -- read a file outside the workspace, listed the
+#: directory holding the OAuth token, reached the network and wrote outside
+#: the checkout -- in the default mode AND in ``proceed-in-sandbox``, the mode
+#: documented as asking first. The only rule that distinguishes the two kinds
+#: of command (``unsandboxed(...)``) is rejected as invalid, and ``strict`` mode
+#: fails the run on the first command of either kind. So a shell here is a
+#: shell on the runner for anyone who can get text in front of the model, and
+#: it is denied whole. The same rule was seen stopping a subagent's command, a
+#: scheduled task's and ``run_workflow``.
+#:
+#: What is left is what the Claude runtime has: a file-read tool. The CLI's
+#: ``grep_search`` / ``list_dir`` / ``find_by_name`` are not offered in this
+#: mode, so the agent navigates by path from the diff and delegates wider
+#: reading to its (equally read-only) subagents. That costs wall clock -- the
+#: one measured review took 12 minutes against 3.5 with a shell -- not depth:
+#: it found more.
+#:
+#: A deny rule is survivable where a missing approval is not: the model gets a
+#: tool error and carries on (verified for each of these).
+ANTIGRAVITY_DENIED_ACTIONS = (
+    "command(*)",
+    "write_file(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "mcp(*)",
+)
+
+#: Characters the ``action(target)`` grammar gives a meaning to. A path holding
+#: one is not rendered into a rule at all -- see :func:`_antigravity_settings`.
+_ANTIGRAVITY_RULE_UNSAFE = frozenset("()*,\"'\n\r")
+
+
+#: The only variables the Antigravity CLI is started with (plus ``LC_*``).
+#: An allowlist where the Claude runtime uses a denylist, because this CLI has
+#: a shell tool whose commands inherit the CLI's environment (measured: a
+#: canary variable printed by ``env`` and readable in ``/proc/self/environ``).
+#: The shell is denied (:data:`ANTIGRAVITY_DENIED_ACTIONS`), and this is the
+#: layer under that rule: were it ever to stop holding, anything the workflow
+#: exports that fuko has never heard of -- a database URL, a third-party token
+#: -- would be one ``printenv`` from the posted review. It also keeps an
+#: ambient ``GEMINI_API_KEY`` / ``GOOGLE_API_KEY`` from moving the seat off the
+#: plan login onto per-token billing.
+_ANTIGRAVITY_ENV_ALLOW = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TERM",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        # A runner behind a proxy or a private CA reaches Google through these.
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        # Not a secret: the GitHub Actions runner finds a finished job's
+        # leftover processes by this variable. The CLI shares this process's
+        # group, so a cancel reaches it; this is for the case nothing can
+        # forward -- the sidecar itself SIGKILLed with the CLI still running.
+        "RUNNER_TRACKING_ID",
+    }
+)
+
+
+def _antigravity_env(env: dict[str, str]) -> dict[str, str]:
+    """Narrow ``env`` to what the Antigravity CLI needs to start and sign in."""
+    return {k: v for k, v in env.items() if k in _ANTIGRAVITY_ENV_ALLOW or k.startswith("LC_")}
+
+
+def _antigravity_settings(env: dict[str, str]) -> str:
+    """Build the per-session ``--settings`` payload for the Antigravity CLI.
+
+    The same credential stores :func:`_permission_settings` denies, spelled as
+    ``read_file(<path>)`` -- a path rule there covers a file or, recursively, a
+    directory, and binds subagents as well as the main agent. As with the
+    Claude runtime this is a denylist, not a jail: a read outside the checkout
+    that no rule names went through (an earlier run of the same read needed an
+    approval and ended the run instead; plan for the permissive answer). A
+    denied read comes back to the model as a tool error.
+
+    A path the rule grammar cannot carry is never rewritten into a rule for
+    some other directory -- and, unlike the Claude runtime, never skipped
+    either: this harness is started WITH a Google login under ``HOME``, so a
+    run that cannot deny that login (or any other store it was asked to) does
+    not start. :class:`HarnessNotAvailableError` carries the reason.
+    """
+    deny = list(ANTIGRAVITY_DENIED_ACTIONS)
+    unusable = []
+    for path, _is_dir in _deny_candidates(env):
+        if not path.startswith("/") or _ANTIGRAVITY_RULE_UNSAFE.intersection(path):
+            unusable.append(path)
+            continue
+        deny.append(f"read_file({path})")
+    deny = list(dict.fromkeys(deny))
+    if unusable:
+        raise HarnessNotAvailableError(
+            "the Antigravity CLI's rule syntax cannot name these paths, so they "
+            f"would be readable by the reviewer: {', '.join(sorted(set(unusable)))}; "
+            "rename or relocate them"
+        )
+    # `_deny_candidates` drops what it cannot anchor a rule on and only says so
+    # on stderr -- right for a runtime that starts without the store it failed
+    # to name, wrong for one started WITH a login under HOME. So the rules this
+    # run cannot do without are worked out again here, and each must be there.
+    home = (env.get("HOME") or "").rstrip("/")
+    if not home.startswith("/"):
+        raise HarnessNotAvailableError(
+            "HOME is unset or not absolute, so the Google login the Antigravity "
+            "CLI would fall back to cannot be named in a deny rule"
+        )
+    # The login itself lives one level down. If that level is a symlink out of
+    # `.gemini`, the rule on `.gemini` does not name where the token really
+    # is, so it gets a rule of its own (the CLI matches on the resolved path).
+    nested = os.path.realpath(f"{home}/.gemini/antigravity-cli")
+    if _ANTIGRAVITY_RULE_UNSAFE.intersection(nested):
+        raise HarnessNotAvailableError(
+            f"the Google login resolves to {nested!r}, which no deny rule can name"
+        )
+    if f"read_file({nested})" not in deny:
+        deny.append(f"read_file({nested})")
+    required = [f"{home}/.gemini"]
+    for raw in (env.get(_ENV_EXTRA_DENY_DIRS) or "").split("\n"):
+        entry = raw.strip()
+        if not entry:
+            continue
+        if raw != entry and os.path.lexists(raw):
+            # The shared builder trims list formatting and denies the trimmed
+            # name; a directory that really is called the padded name would
+            # stay readable.
+            raise HarnessNotAvailableError(
+                f"{_ENV_EXTRA_DENY_DIRS} names {raw!r}, which exists with that "
+                "whitespace in its name and cannot be denied; rename it"
+            )
+        required.append(entry.rstrip("/"))
+    required += [os.path.realpath(path) for path in required]
+    missing = sorted({path for path in required if f"read_file({path})" not in deny})
+    if missing:
+        raise HarnessNotAvailableError(
+            "no deny rule could be built for these paths, so the Antigravity CLI "
+            f"is not started: {', '.join(missing)}"
+        )
+    return json.dumps({"permissions": {"deny": deny}})
+
+
+@dataclass(frozen=True)
+class _AntigravityOutcome:
+    """What folding one ``agy`` event feed yielded."""
+
+    text: str = ""
+    saw_result: bool = False
+    status: str | None = None
+    error: str = ""
+    usage: dict | None = None
+    #: Completed ``agent_response`` steps -- the closest thing this feed has to
+    #: Claude Code's ``num_turns`` (its own ``num_turns`` counts USER turns and
+    #: is always 1 here).
+    turns: int | None = None
+    #: The model the session reports it is running, from the ``init`` event.
+    model: str | None = None
+    denied: tuple[str, ...] = ()
+
+
+def _antigravity_usage(usage: object) -> dict | None:
+    """Re-key an ``agy`` usage mapping onto the names :func:`usage_tokens` reads.
+
+    The CLI reports ``cache_read_tokens`` alongside ``input_tokens`` (fresh
+    input only, as Anthropic's does: 157k input beside 2.2M cache reads on a
+    measured review), so the pairing :data:`_USAGE_FIELDS` documents holds and
+    only the spelling differs. Everything else is passed through untouched.
+    """
+    if not isinstance(usage, dict):
+        return None
+    mapped = dict(usage)
+    if "cache_read_tokens" in mapped:
+        mapped["cache_read_input_tokens"] = mapped.pop("cache_read_tokens")
+    return mapped
+
+
+def _consume_antigravity_stream(lines, emit) -> _AntigravityOutcome:
+    """Fold the Antigravity CLI's NDJSON feed into an :class:`_AntigravityOutcome`.
+
+    Tolerant in the same way :func:`_consume_stream` is. ``emit`` fires once per
+    tool step, when the step first appears (``ACTIVE``), so a killed run's last
+    progress line is the tool it died in.
+    """
+    text = ""
+    saw_result = False
+    status: str | None = None
+    error = ""
+    usage: dict | None = None
+    model: str | None = None
+    denied: tuple[str, ...] = ()
+    responses = 0
+    announced: set[object] = set()
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event")
+        payload = event.get(kind) if isinstance(kind, str) else None
+        if not isinstance(payload, dict):
+            continue
+        if kind == "init":
+            if isinstance(payload.get("model"), str):
+                model = payload["model"]
+        elif kind == "step_update":
+            step_type = payload.get("step_type")
+            if step_type == "agent_response" and payload.get("state") == "DONE":
+                responses += 1
+            elif step_type == "tool":
+                # Only a hashable index can be remembered; a list or object
+                # there is a malformed event, skipped like any other rather
+                # than raised out of the fold.
+                index = payload.get("step_index")
+                if not isinstance(index, (int, str)) or index in announced:
+                    continue
+                announced.add(index)
+                info = payload.get("tool_info")
+                params = info.get("parameters") if isinstance(info, dict) else None
+                emit(
+                    responses + 1,
+                    payload.get("tool_name") or "?",
+                    _tool_arg(params if isinstance(params, dict) else {}),
+                )
+        elif kind == "result":
+            saw_result = True
+            if isinstance(payload.get("status"), str):
+                status = payload["status"]
+            if isinstance(payload.get("response"), str):
+                text = payload["response"]
+            if isinstance(payload.get("error"), str):
+                error = payload["error"]
+            usage = _antigravity_usage(payload.get("usage"))
+            actions = payload.get("denied_actions")
+            if isinstance(actions, list):
+                denied = tuple(str(a.get("action") or "?") for a in actions if isinstance(a, dict))
+    return _AntigravityOutcome(
+        text=text,
+        saw_result=saw_result,
+        status=status,
+        error=error,
+        usage=usage,
+        turns=responses or None,
+        model=model,
+        denied=denied,
+    )
+
+
+def _antigravity_failure(outcome: _AntigravityOutcome, model: str) -> str | None:
+    """Why a finished ``agy`` run is NOT a review, or None when it is one.
+
+    The exit code cannot answer this: the CLI exits 0 with
+    ``status: "SUCCESS"`` and an empty response when it auto-denied an action
+    it could not ask about. Each reason is spelled out because every one of
+    them otherwise reads downstream as "the model returned no JSON".
+    """
+    if not outcome.saw_result:
+        return "the agy event feed ended without a result event"
+    if outcome.denied:
+        actions = ", ".join(dict.fromkeys(outcome.denied))
+        return f"agy auto-denied an action headless mode cannot approve: {actions}"
+    if outcome.status != "SUCCESS":
+        return f"agy ended with status {outcome.status or 'unknown'}: {outcome.error}".rstrip(": ")
+    if outcome.model is not None and outcome.model != model:
+        return f"agy answered as {outcome.model!r}, not the configured {model!r}"
+    if not outcome.text.strip():
+        return "agy returned an empty response"
+    return None
+
+
+def run_antigravity_review(
+    prompt: str,
+    repo_dir: Path,
+    *,
+    cwd: Path,
+    model: str,
+    env: dict[str, str],
+    timeout: int,
+    transcript: Transcript | None = None,
+) -> HarnessResult:
+    """Run the Antigravity CLI headless over ``repo_dir`` and return its final text.
+
+    The unmodified CLI in its documented headless mode, on the runner's own
+    Google AI plan login (``agy login``, a token under ``~/.gemini``). That is
+    the arrangement Google's terms permit for plan quota; routing the plan's
+    OAuth token through a translating proxy into another agent loop is the one
+    they name as prohibited, which is why this is a harness and not a preset on
+    the Claude Code one.
+
+    The isolation differs from :func:`run_review` in ways a caller MUST honour:
+
+    * **The checkout has to be stripped first** with
+      :data:`sidecar.reviewer.checkout.ANTIGRAVITY_CONFIG_NAMES`. This CLI loads
+      rules, **hooks** (arbitrary commands, run as the runner user), MCP
+      servers and plugins from every workspace folder, and ``--add-dir`` roots
+      are workspace folders: verified on agy 1.5.29, a ``SessionStart`` hook in
+      the added directory's ``.agents/hooks.json`` executed, and so did one in a
+      subdirectory that a root ``.gemini/config.json`` pointed at. With the root
+      clean, nothing below it loads. There is no flag that turns project
+      customization off, so unlike Claude Code's clean-cwd arrangement the strip
+      is the ONLY layer on this vector -- which is also why the CLI's
+      self-update is disabled here: a release that discovers config under a new
+      name must not arrive unreviewed.
+    * **There is no shell**, because the CLI's sandbox is not a boundary --
+      :data:`ANTIGRAVITY_DENIED_ACTIONS`.
+    * ``search_web`` cannot be denied by any rule this CLI documents: the
+      model can still put a short string into a Google search.
+
+    The prompt goes over stdin as one ``stream-json`` user message (``-p``
+    takes the prompt on argv, where a diff does not fit), and closing stdin is
+    what ends the session after that turn. The result is judged by the terminal
+    event, never the exit code -- see :func:`_antigravity_failure`.
+    """
+    binary = shutil.which("agy", path=env.get("PATH"))
+    if binary is None:
+        raise HarnessNotAvailableError(
+            "the 'agy' CLI (Antigravity) is not on PATH; install it on this "
+            "runner or remove this model entry"
+        )
+    cmd = [
+        binary,
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--model",
+        model,
+        "--add-dir",
+        str(repo_dir),
+        "--settings",
+        _antigravity_settings(env),
+        # Not a boundary (see ANTIGRAVITY_DENIED_ACTIONS) and, with the shell
+        # denied, not load-bearing: kept so that a command which somehow ran
+        # would at least start out confined.
+        "--sandbox",
+        "--disable-slash-commands",
+    ]
+    run_env = {**_antigravity_env(env), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    start = time.monotonic()
+
+    def _emit(turn: int, tool: str, arg: str) -> None:
+        mins = int((time.monotonic() - start) // 60)
+        print(f"fuko: agentic {model} [{mins}m t{turn}] {tool} {arg}", file=sys.stderr, flush=True)
+
+    message = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+    returncode, outcome, stderr, timed_out = _drive(
+        cmd,
+        prompt=message,
+        cwd=cwd,
+        env=run_env,
+        timeout=timeout,
+        emit=_emit,
+        transcript=transcript,
+        fold=_consume_antigravity_stream,
+    )
+    if timed_out:
+        return HarnessResult(
+            returncode=TIMEOUT_RETURNCODE,
+            text="",
+            stderr=stderr or f"review timed out after {timeout}s",
+            timed_out=True,
+            usage=outcome.usage,
+            turns=outcome.turns,
+        )
+    failure = _antigravity_failure(outcome, model)
+    if failure is None and returncode < 0:
+        # Killed -- a cancelled run, an OOM kill. A terminal event may already
+        # have been in the pipe; a review nobody let finish is not posted.
+        failure = f"the Antigravity CLI was killed by signal {-returncode}"
+    if failure is not None:
+        print(
+            f"fuko: agentic {model} harness failed: {_flatten(failure)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        # The harness's own report, so it travels as stderr (which the driver
+        # trusts for auth/throttle classification) and never as review text.
+        return HarnessResult(
+            returncode=returncode or 1,
+            text="",
+            stderr=f"{failure}\n{stderr}".strip(),
+            usage=outcome.usage,
+            turns=outcome.turns,
+        )
+    return HarnessResult(
+        returncode=0,
+        text=outcome.text,
+        stderr=stderr,
+        usage=outcome.usage,
+        turns=outcome.turns,
+    )
