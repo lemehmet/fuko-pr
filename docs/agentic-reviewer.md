@@ -751,21 +751,15 @@ flag, so `tool_timeout` is the only bound. `turns` counts agent responses.
 feed it records no tool figures and reads `complete = false`; the stored blob
 is whole.
 
-**Cancellation.** Each harness runs in its own session, so a signal to the
-runner's process group does not reach it. `fuko review` forwards its own end
-instead. On SIGINT or SIGTERM it kills every harness process group and then
-lets the signal do what it always did: Ctrl-C still raises
-`KeyboardInterrupt`, so checkouts are deleted and transcripts closed on the
-way out, and SIGTERM still ends the process. Handlers are installed only
-over a plain process's defaults; a runner that hands fuko these signals
-already ignored keeps them ignored. The CLI keeps `RUNNER_TRACKING_ID` so a
-GitHub Actions runner can reap what a SIGKILL leaves behind.
-
-**Timeouts.** On `tool_timeout` the harness sends SIGTERM to the CLI alone,
-waits up to five seconds for its process group to empty, then SIGKILLs the
-group. The order matters for any harness with helpers: this CLI runs a
-command as its own session leader and reaps it through a helper, so a plain
-kill of the CLI, or of the group at once, left the command running.
+**Cancellation and timeouts.** The CLI runs in `fuko review`'s own process
+group, like the Claude runtime, so a cancelled job's signal or a Ctrl-C
+reaches it directly; there is nothing to forward. On `tool_timeout` it is
+killed. Both are only sound because the seat has no shell: with `command(*)`
+denied the CLI was observed to start no other process over a whole session
+(subagents included), so there is no descendant to outlive it. A CLI killed
+by a signal is reported as a failed branch even if it had already written
+its result. The CLI also keeps `RUNNER_TRACKING_ID`, which is how a GitHub
+Actions runner finds a process left behind by a job that was SIGKILLed.
 
 **State the CLI keeps.** Each run leaves a conversation database under
 `~/.gemini/antigravity-cli/conversations/` holding the prompt, diff included.

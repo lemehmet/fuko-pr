@@ -48,14 +48,12 @@ contributor's pull request:
 
 from __future__ import annotations
 
-import atexit
 import json
 import math
 import os
 import posixpath
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -1047,118 +1045,6 @@ def _tee(lines, transcript: Transcript):
         yield raw
 
 
-#: How long a timed-out harness gets to clean up after SIGTERM before SIGKILL.
-_KILL_GRACE_SECONDS = 5
-
-#: Harness processes currently running under :func:`_drive`. Each is the
-#: leader of its own session (that is what lets a timeout take its whole
-#: group), which also means a signal aimed at THIS process's group no longer
-#: reaches it: a cancelled job, or a Ctrl-C, would leave the CLI running
-#: against the plan's quota with the prompt in hand. So this process passes
-#: its own end on -- :func:`forward_termination`.
-#:
-#: The protocol is two lines and has no lock for the handler to wait on:
-#: the handler sets :data:`_shutting_down` and THEN kills everything in the
-#: set; a spawner adds its child to the set and THEN reads the flag. Whichever
-#: order those interleave in, a child is either in the set when the handler
-#: reads it or sees the flag when its spawner does.
-_LIVE_HARNESSES: set[subprocess.Popen] = set()
-_LIVE_HARNESSES_LOCK = threading.Lock()  # add/discard only; never the handler
-_shutting_down = False
-_exit_hook_registered = False
-_signal_hooks_installed = False
-_previous_handlers: dict[int, object] = {}
-
-
-def _reap_live_harnesses() -> None:
-    """SIGKILL the process group of every harness still running."""
-    # `tuple(set)` is one C call, so it cannot observe the set mid-resize even
-    # though the signal handler calls this without the lock.
-    for proc in tuple(_LIVE_HARNESSES):
-        _signal_group(proc, signal.SIGKILL)
-
-
-def _on_signal(signum: int, frame: object) -> None:
-    """Stop every harness, then let the signal do what it would have done.
-
-    For SIGINT that is Python's ``KeyboardInterrupt``: the run unwinds, so each
-    branch's ``finally`` still deletes its checkout and closes its transcript,
-    and a concurrent round's pool drains at once because the CLIs its threads
-    were reading are gone. For SIGTERM it is the default action, which never
-    ran ``finally`` blocks in the first place.
-    """
-    global _shutting_down
-    _shutting_down = True
-    _reap_live_harnesses()
-    previous = _previous_handlers.get(signum)
-    if callable(previous):
-        previous(signum, frame)
-        return
-    signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
-
-
-def forward_termination() -> None:
-    """Arrange for this process's end to reach its harness sessions.
-
-    ``atexit`` covers a normal exit. SIGTERM (how a CI runner cancels a job)
-    and SIGINT get :func:`_on_signal`, installed only over the dispositions a
-    plain process starts with -- an embedding application's own handler, or a
-    signal the parent chose to ignore, is not this module's to replace -- and
-    only from the main thread, the one place Python lets a handler be set.
-
-    That last condition is why ``fuko review`` calls this itself before it
-    starts any branch: a concurrent round enters :func:`_drive` on pool
-    threads. :func:`_drive` calls it too, for the exit hook and for callers
-    that never went through the runner; an off-main call does not use up the
-    main thread's chance.
-
-    A SIGKILL or an OOM kill cannot be forwarded by anyone; on a GitHub Actions
-    runner the job's ``RUNNER_TRACKING_ID`` is what finds the orphan then,
-    which is why every harness is started with it.
-    """
-    global _exit_hook_registered, _signal_hooks_installed
-    if not _exit_hook_registered:
-        _exit_hook_registered = True
-        atexit.register(_reap_live_harnesses)
-    if _signal_hooks_installed or threading.current_thread() is not threading.main_thread():
-        return
-    _signal_hooks_installed = True
-    try:
-        for signum, plain in (
-            (signal.SIGTERM, signal.SIG_DFL),
-            (signal.SIGINT, signal.default_int_handler),
-        ):
-            current = signal.getsignal(signum)
-            if current is plain:
-                _previous_handlers[signum] = current
-                signal.signal(signum, _on_signal)
-    except (ValueError, OSError):
-        pass  # no signals here (an embedded interpreter); atexit still stands
-
-
-def _group_alive(proc: subprocess.Popen) -> bool:
-    """Whether any process is left in ``proc``'s process group."""
-    try:
-        os.killpg(proc.pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True  # it exists; we just may not signal it
-    return True
-
-
-def _signal_group(proc: subprocess.Popen, sig: int) -> None:
-    """Send ``sig`` to ``proc``'s process group, falling back to the child alone."""
-    try:
-        os.killpg(proc.pid, sig)
-    except OSError:
-        try:
-            proc.send_signal(sig)
-        except OSError:
-            pass  # already gone
-
-
 def _drive(
     cmd: list[str],
     *,
@@ -1188,20 +1074,12 @@ def _drive(
     process outright -- the driver classifies that as throttle-class via
     TIMEOUT_RETURNCODE exactly as the old ``subprocess.run(timeout=...)`` did.
     """
-    forward_termination()
-    proc = _spawn(cmd, cwd, env)
-    with _LIVE_HARNESSES_LOCK:
-        _LIVE_HARNESSES.add(proc)
-    if _shutting_down:
-        # The signal came while this child was being started: the handler's
-        # sweep may have run before the line above. Flag-after-add closes it.
-        _signal_group(proc, signal.SIGKILL)
-    return _attend(proc, prompt, timeout, emit, transcript, fold)
-
-
-def _spawn(cmd: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Popen:
-    """Start the harness CLI as the leader of its own session."""
-    return subprocess.Popen(
+    # The child stays in this process's session and process group, as it always
+    # has: a cancelled job's signal, or a Ctrl-C, reaches it the way it reaches
+    # this process, with nothing here to forward. That is only sound because
+    # neither harness has a shell: a CLI with descendants would need its own
+    # group to be killed whole, and then its own cancellation path too.
+    proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -1231,49 +1109,12 @@ def _spawn(cmd: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Popen:
         errors="replace",
         cwd=str(cwd),
         env=env,
-        # Its own session, so the timeout can take the whole process GROUP
-        # (see `_kill`). POSIX-only by construction, like the rest of this
-        # module's path handling.
-        start_new_session=True,
     )
-
-
-def _attend(
-    proc: subprocess.Popen,
-    prompt: str,
-    timeout: int,
-    emit,
-    transcript: Transcript | None,
-    fold,
-) -> tuple[int, _StreamOutcome, str, bool]:
-    """Feed a started harness its prompt and fold its output until it ends."""
     timed_out = threading.Event()
 
     def _kill() -> None:
         timed_out.set()
-        # Ask first, then insist. A harness with a shell tool has descendants,
-        # and the Antigravity CLI runs a shell command as a session
-        # leader of its own: neither a kill of the child nor of its process
-        # group reaches it (measured: a `sleep 600` outlived both, reparented
-        # to init). The CLI does reap it when it is TERMINATED rather than
-        # killed -- and only when the CLI ALONE is: SIGTERM to the whole group
-        # takes down the helper it reaps through, and the command survives
-        # again. So: SIGTERM to the child, a short grace, SIGKILL to the group.
-        try:
-            proc.terminate()
-        except OSError:
-            pass  # already gone
-        # Wait for the GROUP to empty, not just the child: the CLI exits at once
-        # and leaves the reaping to a helper, so a SIGKILL timed off the child's
-        # exit lands on that helper mid-cleanup (measured -- the command
-        # survived a third time).
-        deadline = time.monotonic() + _KILL_GRACE_SECONDS
-        while time.monotonic() < deadline and _group_alive(proc):
-            time.sleep(0.1)
-        # Unconditional: a descendant that ignored SIGTERM may still hold the
-        # stdout pipe, which would keep the fold -- and this run -- alive past
-        # its deadline. A group that is already gone is not an error.
-        _signal_group(proc, signal.SIGKILL)
+        proc.kill()
 
     timer = threading.Timer(timeout, _kill)
     timer.start()
@@ -1298,13 +1139,11 @@ def _attend(
         # A fold that raises (or a Ctrl-C) must not leave the harness running:
         # the caller deletes the checkout on its way out, and the timer that
         # would eventually have killed the child is cancelled just below.
-        _signal_group(proc, signal.SIGKILL)
+        proc.kill()
         proc.wait()
         raise
     finally:
         timer.cancel()
-        with _LIVE_HARNESSES_LOCK:
-            _LIVE_HARNESSES.discard(proc)
         # Closed here rather than only by the caller: the feed is over the
         # moment the fold returns, on the kill path as much as the clean one.
         # `close()` is idempotent, so the driver's own `finally` -- which also
@@ -1439,13 +1278,28 @@ def _antigravity_settings(env: dict[str, str]) -> str:
             f"would be readable by the reviewer: {', '.join(sorted(set(unusable)))}; "
             "rename or relocate them"
         )
+    # `_deny_candidates` drops what it cannot anchor a rule on and only says so
+    # on stderr -- right for a runtime that starts without the store it failed
+    # to name, wrong for one started WITH a login under HOME. So the rules this
+    # run cannot do without are worked out again here, and each must be there.
     home = (env.get("HOME") or "").rstrip("/")
-    if home and f"read_file({home}/.gemini)" not in deny:
-        # `_deny_candidates` drops a HOME it cannot anchor rules on (and says
-        # so); for this harness that means the token is unprotected.
+    if not home.startswith("/"):
         raise HarnessNotAvailableError(
-            f"no deny rule could be built for the Google login under HOME={home!r}; "
-            "the Antigravity CLI is not started without one"
+            "HOME is unset or not absolute, so the Google login the Antigravity "
+            "CLI would fall back to cannot be named in a deny rule"
+        )
+    required = [f"{home}/.gemini"]
+    required += [
+        entry.strip().rstrip("/")
+        for entry in (env.get(_ENV_EXTRA_DENY_DIRS) or "").split("\n")
+        if entry.strip()
+    ]
+    required += [os.path.realpath(path) for path in required]
+    missing = sorted({path for path in required if f"read_file({path})" not in deny})
+    if missing:
+        raise HarnessNotAvailableError(
+            "no deny rule could be built for these paths, so the Antigravity CLI "
+            f"is not started: {', '.join(missing)}"
         )
     return json.dumps({"permissions": {"deny": deny}})
 
@@ -1677,6 +1531,10 @@ def run_antigravity_review(
             turns=outcome.turns,
         )
     failure = _antigravity_failure(outcome, model)
+    if failure is None and returncode < 0:
+        # Killed -- a cancelled run, an OOM kill. A terminal event may already
+        # have been in the pipe; a review nobody let finish is not posted.
+        failure = f"the Antigravity CLI was killed by signal {-returncode}"
     if failure is not None:
         print(
             f"fuko: agentic {model} harness failed: {_flatten(failure)}",
