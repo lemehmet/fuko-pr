@@ -600,7 +600,8 @@ t.join()
 """
 
 
-def test_a_terminated_sidecar_takes_its_harness_down(tmp_path):
+@pytest.mark.parametrize("sig", [15, 2], ids=["SIGTERM", "SIGINT"])
+def test_a_terminated_sidecar_takes_its_harness_down(tmp_path, sig):
     # The CLI is its own session leader, so the SIGTERM a cancelled job sends
     # to the sidecar would not reach it; the sidecar has to pass it on.
     import signal
@@ -624,8 +625,8 @@ def test_a_terminated_sidecar_takes_its_harness_down(tmp_path):
             assert time.monotonic() < deadline, "the fake CLI never started"
             time.sleep(0.05)
         pid = int(pidfile.read_text())
-        sidecar.send_signal(signal.SIGTERM)
-        assert sidecar.wait(timeout=10) == -signal.SIGTERM
+        sidecar.send_signal(sig)
+        assert sidecar.wait(timeout=10) == -sig
         deadline = time.monotonic() + 5
         while True:
             try:
@@ -665,7 +666,7 @@ def test_a_sigterm_during_spawn_still_reaches_the_new_harness(tmp_path, monkeypa
 
     def spawn_then_signal(cmd, cwd, env):
         proc = real_spawn(cmd, cwd, env)
-        harness._on_sigterm(signal.SIGTERM, None)  # arrives mid-spawn
+        harness._on_signal(signal.SIGTERM, None)  # arrives mid-spawn
         assert not died, "the handler must defer while the registry is held"
         return proc
 
@@ -696,3 +697,19 @@ def test_a_sigterm_during_spawn_still_reaches_the_new_harness(tmp_path, monkeypa
     finally:
         harness._termination_pending = None
         harness._LIVE_HARNESSES.clear()
+
+
+def test_the_handler_dies_holding_the_registry(monkeypatch):
+    # Released before the kill list is taken, a pool thread could spawn in the
+    # gap and be left behind. The lock is held from the check to the end.
+    import signal
+
+    held = []
+    monkeypatch.setattr(
+        harness, "_die_of", lambda signum: held.append(harness._LIVE_HARNESSES_LOCK.locked())
+    )
+    try:
+        harness._on_signal(signal.SIGTERM, None)
+        assert held == [True]
+    finally:
+        harness._LIVE_HARNESSES_LOCK.release()

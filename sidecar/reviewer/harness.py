@@ -1069,7 +1069,12 @@ _sigterm_hook_installed = False
 
 
 def _die_of(signum: int) -> None:
-    """End this process as the signal would have, harnesses first."""
+    """End this process as the signal would have, harnesses first.
+
+    Called WITH the registry lock held and never gives it back: nothing can
+    spawn between the kill loop and the end of the process, so no harness is
+    born after the list it was killed from.
+    """
     for proc in list(_LIVE_HARNESSES):
         _signal_group(proc, signal.SIGKILL)
     if threading.current_thread() is threading.main_thread():
@@ -1081,19 +1086,20 @@ def _die_of(signum: int) -> None:
 
 @contextlib.contextmanager
 def _harness_registry():
-    """Hold the registry of live harnesses; settle a deferred SIGTERM on release.
+    """Hold the registry of live harnesses; settle a deferred signal before release.
 
     A spawn happens INSIDE this, so that a harness is never alive and
     unregistered at a moment the handler could act: either the handler gets
-    the lock (and sees every live harness), or it defers to the holder, who
-    by the time it lets go has registered the one it was starting.
+    the lock (and sees every live harness, and keeps the lock to the end), or
+    it defers to the holder, who by then has registered the one it was
+    starting and dies still holding the lock.
     """
-    try:
-        with _LIVE_HARNESSES_LOCK:
+    with _LIVE_HARNESSES_LOCK:
+        try:
             yield
-    finally:
-        if _termination_pending is not None:
-            _die_of(_termination_pending)
+        finally:
+            if _termination_pending is not None:
+                _die_of(_termination_pending)
 
 
 def _reap_live_harnesses() -> None:
@@ -1104,24 +1110,24 @@ def _reap_live_harnesses() -> None:
         _signal_group(proc, signal.SIGKILL)
 
 
-def _on_sigterm(signum: int, frame: object) -> None:
+def _on_signal(signum: int, frame: object) -> None:
     """Take the harnesses down, then die of the signal as if unhandled."""
     global _termination_pending
     if not _LIVE_HARNESSES_LOCK.acquire(blocking=False):
         # Mid-update -- perhaps by this very thread, with a child spawned and
-        # not yet registered. Whoever holds it finishes the job on release.
+        # not yet registered. Whoever holds it finishes the job before release.
         _termination_pending = signum
         return
-    _LIVE_HARNESSES_LOCK.release()
-    _die_of(signum)
+    _die_of(signum)  # lock kept: see there
 
 
 def forward_termination() -> None:
     """Arrange for this process's end to reach its harness sessions.
 
-    ``atexit`` covers a normal exit and a ``KeyboardInterrupt``; SIGTERM -- how
-    a CI runner cancels a job -- skips ``atexit`` by default, so it gets a
-    handler, but only where none is installed (an embedding application's own
+    ``atexit`` covers a normal exit. SIGTERM -- how a CI runner cancels a job
+    -- skips ``atexit`` by default, and SIGINT would reach it only after the
+    branch pool had drained, so both get a handler, but only where none is
+    installed (an embedding application's own
     handler is not this module's to replace) and only from the main thread,
     the one place Python lets a handler be set.
 
@@ -1147,7 +1153,14 @@ def forward_termination() -> None:
         _sigterm_hook_installed = True
     try:
         if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
-            signal.signal(signal.SIGTERM, _on_sigterm)
+            signal.signal(signal.SIGTERM, _on_signal)
+        # SIGINT too. Python's own handler raises KeyboardInterrupt on the main
+        # thread, which in a concurrent round is waiting on a pool whose
+        # threads are each reading a harness that -- being in its own session
+        # -- never saw the Ctrl-C; the interrupt would then sit behind the
+        # pool's shutdown until every `tool_timeout` fired.
+        if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+            signal.signal(signal.SIGINT, _on_signal)
     except (ValueError, OSError):
         pass  # no signals here (an embedded interpreter); atexit still stands
 
