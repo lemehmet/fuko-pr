@@ -649,3 +649,50 @@ def test_a_symlinked_login_directory_is_denied_at_both_paths(tmp_path):
     deny = json.loads(_antigravity_settings({"HOME": str(home)}))["permissions"]["deny"]
     assert f"read_file({home}/.gemini)" in deny
     assert f"read_file({shared.resolve()})" in deny
+
+
+def test_a_sigterm_during_spawn_still_reaches_the_new_harness(tmp_path, monkeypatch):
+    # The window between "the child exists" and "the child is registered": the
+    # handler cannot have the registry then, so it defers, and the spawner
+    # settles it on release -- with the new child in the registry.
+    import signal
+
+    binary = tmp_path / "agy"
+    binary.write_text("#!/bin/sh\nexec sleep 60\n")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    real_spawn = harness._spawn
+    died = []
+
+    def spawn_then_signal(cmd, cwd, env):
+        proc = real_spawn(cmd, cwd, env)
+        harness._on_sigterm(signal.SIGTERM, None)  # arrives mid-spawn
+        assert not died, "the handler must defer while the registry is held"
+        return proc
+
+    class _Died(Exception):
+        pass
+
+    def fake_die(signum):
+        died.append((signum, [p.pid for p in harness._LIVE_HARNESSES]))
+        for proc in list(harness._LIVE_HARNESSES):
+            harness._signal_group(proc, signal.SIGKILL)
+            proc.wait()
+        raise _Died
+
+    monkeypatch.setattr(harness, "_spawn", spawn_then_signal)
+    monkeypatch.setattr(harness, "_die_of", fake_die)
+    try:
+        with pytest.raises(_Died):
+            harness._drive(
+                [str(binary)],
+                prompt="p",
+                cwd=tmp_path,
+                env={"PATH": "/usr/bin:/bin"},
+                timeout=30,
+                emit=lambda *a: None,
+            )
+        assert died and died[0][0] == signal.SIGTERM
+        assert len(died[0][1]) == 1, "the child spawned mid-signal was registered when reaped"
+    finally:
+        harness._termination_pending = None
+        harness._LIVE_HARNESSES.clear()

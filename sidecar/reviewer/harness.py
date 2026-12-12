@@ -49,6 +49,7 @@ contributor's pull request:
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import math
 import os
@@ -1057,11 +1058,42 @@ _KILL_GRACE_SECONDS = 5
 #: quota with the prompt in hand. So this process forwards its own end --
 #: :func:`_reap_live_harnesses` at exit, and on SIGTERM.
 _LIVE_HARNESSES: set[subprocess.Popen] = set()
-# Re-entrant: the SIGTERM handler runs on the main thread between two
-# bytecodes, possibly while that same thread holds this lock in `_drive`.
-_LIVE_HARNESSES_LOCK = threading.RLock()
+# Never WAITED for by the SIGTERM handler: that runs on the main thread between
+# two bytecodes, possibly while this same thread holds the lock around a spawn.
+# It tries the lock and, if it cannot have it, leaves a note for whoever does
+# (`_termination_pending`, honoured by `_harness_registry` on release).
+_LIVE_HARNESSES_LOCK = threading.Lock()
+_termination_pending: int | None = None
 _exit_hook_registered = False
 _sigterm_hook_installed = False
+
+
+def _die_of(signum: int) -> None:
+    """End this process as the signal would have, harnesses first."""
+    for proc in list(_LIVE_HARNESSES):
+        _signal_group(proc, signal.SIGKILL)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+    # A pool thread cannot reset the handler; exit with the shell's code for it.
+    os._exit(128 + signum)
+
+
+@contextlib.contextmanager
+def _harness_registry():
+    """Hold the registry of live harnesses; settle a deferred SIGTERM on release.
+
+    A spawn happens INSIDE this, so that a harness is never alive and
+    unregistered at a moment the handler could act: either the handler gets
+    the lock (and sees every live harness), or it defers to the holder, who
+    by the time it lets go has registered the one it was starting.
+    """
+    try:
+        with _LIVE_HARNESSES_LOCK:
+            yield
+    finally:
+        if _termination_pending is not None:
+            _die_of(_termination_pending)
 
 
 def _reap_live_harnesses() -> None:
@@ -1074,9 +1106,14 @@ def _reap_live_harnesses() -> None:
 
 def _on_sigterm(signum: int, frame: object) -> None:
     """Take the harnesses down, then die of the signal as if unhandled."""
-    _reap_live_harnesses()
-    signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
+    global _termination_pending
+    if not _LIVE_HARNESSES_LOCK.acquire(blocking=False):
+        # Mid-update -- perhaps by this very thread, with a child spawned and
+        # not yet registered. Whoever holds it finishes the job on release.
+        _termination_pending = signum
+        return
+    _LIVE_HARNESSES_LOCK.release()
+    _die_of(signum)
 
 
 def forward_termination() -> None:
@@ -1166,7 +1203,16 @@ def _drive(
     process outright -- the driver classifies that as throttle-class via
     TIMEOUT_RETURNCODE exactly as the old ``subprocess.run(timeout=...)`` did.
     """
-    proc = subprocess.Popen(
+    forward_termination()
+    with _harness_registry():
+        proc = _spawn(cmd, cwd, env)
+        _LIVE_HARNESSES.add(proc)
+    return _attend(proc, prompt, timeout, emit, transcript, fold)
+
+
+def _spawn(cmd: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Popen:
+    """Start the harness CLI as the leader of its own session."""
+    return subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -1201,9 +1247,17 @@ def _drive(
         # module's path handling.
         start_new_session=True,
     )
-    forward_termination()
-    with _LIVE_HARNESSES_LOCK:
-        _LIVE_HARNESSES.add(proc)
+
+
+def _attend(
+    proc: subprocess.Popen,
+    prompt: str,
+    timeout: int,
+    emit,
+    transcript: Transcript | None,
+    fold,
+) -> tuple[int, _StreamOutcome, str, bool]:
+    """Feed a started harness its prompt and fold its output until it ends."""
     timed_out = threading.Event()
 
     def _kill() -> None:
@@ -1260,7 +1314,7 @@ def _drive(
         raise
     finally:
         timer.cancel()
-        with _LIVE_HARNESSES_LOCK:
+        with _harness_registry():
             _LIVE_HARNESSES.discard(proc)
         # Closed here rather than only by the caller: the feed is over the
         # moment the fold returns, on the kill path as much as the clean one.
