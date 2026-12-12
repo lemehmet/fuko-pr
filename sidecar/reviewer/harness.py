@@ -1288,12 +1288,30 @@ def _antigravity_settings(env: dict[str, str]) -> str:
             "HOME is unset or not absolute, so the Google login the Antigravity "
             "CLI would fall back to cannot be named in a deny rule"
         )
+    # The login itself lives one level down. If that level is a symlink out of
+    # `.gemini`, the rule on `.gemini` does not name where the token really
+    # is, so it gets a rule of its own (the CLI matches on the resolved path).
+    nested = os.path.realpath(f"{home}/.gemini/antigravity-cli")
+    if _ANTIGRAVITY_RULE_UNSAFE.intersection(nested):
+        raise HarnessNotAvailableError(
+            f"the Google login resolves to {nested!r}, which no deny rule can name"
+        )
+    if f"read_file({nested})" not in deny:
+        deny.append(f"read_file({nested})")
     required = [f"{home}/.gemini"]
-    required += [
-        entry.strip().rstrip("/")
-        for entry in (env.get(_ENV_EXTRA_DENY_DIRS) or "").split("\n")
-        if entry.strip()
-    ]
+    for raw in (env.get(_ENV_EXTRA_DENY_DIRS) or "").split("\n"):
+        entry = raw.strip()
+        if not entry:
+            continue
+        if raw != entry and os.path.lexists(raw):
+            # The shared builder trims list formatting and denies the trimmed
+            # name; a directory that really is called the padded name would
+            # stay readable.
+            raise HarnessNotAvailableError(
+                f"{_ENV_EXTRA_DENY_DIRS} names {raw!r}, which exists with that "
+                "whitespace in its name and cannot be denied; rename it"
+            )
+        required.append(entry.rstrip("/"))
     required += [os.path.realpath(path) for path in required]
     missing = sorted({path for path in required if f"read_file({path})" not in deny})
     if missing:

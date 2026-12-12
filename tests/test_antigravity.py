@@ -644,3 +644,19 @@ def test_a_killed_cli_is_a_failure_even_with_a_result_in_the_pipe(tmp_path, monk
         "p", tmp_path, cwd=tmp_path, model="m", env={"HOME": str(tmp_path)}, timeout=5
     )
     assert result.returncode != 0 and result.text == "" and "signal 9" in result.stderr
+
+
+def test_a_login_relocated_below_the_login_directory_gets_its_own_rule(tmp_path):
+    store = tmp_path / "elsewhere"
+    store.mkdir()
+    (tmp_path / ".gemini").mkdir()
+    (tmp_path / ".gemini" / "antigravity-cli").symlink_to(store)
+    deny = json.loads(_antigravity_settings({"HOME": str(tmp_path)}))["permissions"]["deny"]
+    assert f"read_file({os.path.realpath(store)})" in deny
+
+
+def test_an_extra_deny_dir_that_really_has_padding_in_its_name_stops_the_run(tmp_path):
+    padded = tmp_path / "oauth "
+    padded.mkdir()
+    with pytest.raises(HarnessNotAvailableError, match="whitespace"):
+        _antigravity_settings({"HOME": str(tmp_path), "FUKO_EXTRA_DENY_DIRS": str(padded)})
