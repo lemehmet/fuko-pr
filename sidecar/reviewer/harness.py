@@ -1233,10 +1233,10 @@ _ANTIGRAVITY_ENV_ALLOW = frozenset(
         "no_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
-        # Not a secret, and load-bearing: the GitHub Actions runner finds a
-        # finished job's leftover processes by this variable. The CLI runs in
-        # its own session, so without it nothing would reap one that outlived
-        # a killed sidecar.
+        # Not a secret: the GitHub Actions runner finds a finished job's
+        # leftover processes by this variable. The CLI shares this process's
+        # group, so a cancel reaches it; this is for the case nothing can
+        # forward -- the sidecar itself SIGKILLed with the CLI still running.
         "RUNNER_TRACKING_ID",
     }
 )
