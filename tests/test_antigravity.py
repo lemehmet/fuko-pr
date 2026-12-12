@@ -604,7 +604,6 @@ t.join()
 def test_a_terminated_sidecar_takes_its_harness_down(tmp_path, sig):
     # The CLI is its own session leader, so the SIGTERM a cancelled job sends
     # to the sidecar would not reach it; the sidecar has to pass it on.
-    import signal
     import subprocess
     import sys
 
