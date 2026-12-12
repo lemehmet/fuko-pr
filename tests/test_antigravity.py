@@ -579,7 +579,13 @@ def test_an_unreadable_subtree_cannot_be_vouched_for(tmp_path, monkeypatch):
 
 
 _SIGTERM_SCRIPT = """
-import sys, threading
+import signal, sys, threading
+# Start from the dispositions a shell gives a foreground command. A CI agent
+# may hand its children SIGTERM/SIGINT already IGNORED, and an ignored signal
+# is inherited: forward_termination rightly leaves a non-default disposition
+# alone, and then there is nothing here to test.
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+signal.signal(signal.SIGINT, signal.default_int_handler)
 from pathlib import Path
 from sidecar.reviewer import harness
 
