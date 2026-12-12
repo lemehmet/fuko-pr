@@ -49,7 +49,6 @@ contributor's pull request:
 from __future__ import annotations
 
 import atexit
-import contextlib
 import json
 import math
 import os
@@ -1054,113 +1053,86 @@ _KILL_GRACE_SECONDS = 5
 #: Harness processes currently running under :func:`_drive`. Each is the
 #: leader of its own session (that is what lets a timeout take its whole
 #: group), which also means a signal aimed at THIS process's group no longer
-#: reaches it: a cancelled job would leave the CLI running against the plan's
-#: quota with the prompt in hand. So this process forwards its own end --
-#: :func:`_reap_live_harnesses` at exit, and on SIGTERM.
+#: reaches it: a cancelled job, or a Ctrl-C, would leave the CLI running
+#: against the plan's quota with the prompt in hand. So this process passes
+#: its own end on -- :func:`forward_termination`.
+#:
+#: The protocol is two lines and has no lock for the handler to wait on:
+#: the handler sets :data:`_shutting_down` and THEN kills everything in the
+#: set; a spawner adds its child to the set and THEN reads the flag. Whichever
+#: order those interleave in, a child is either in the set when the handler
+#: reads it or sees the flag when its spawner does.
 _LIVE_HARNESSES: set[subprocess.Popen] = set()
-# Never WAITED for by the SIGTERM handler: that runs on the main thread between
-# two bytecodes, possibly while this same thread holds the lock around a spawn.
-# It tries the lock and, if it cannot have it, leaves a note for whoever does
-# (`_termination_pending`, honoured by `_harness_registry` on release).
-_LIVE_HARNESSES_LOCK = threading.Lock()
-_termination_pending: int | None = None
+_LIVE_HARNESSES_LOCK = threading.Lock()  # add/discard only; never the handler
+_shutting_down = False
 _exit_hook_registered = False
-_sigterm_hook_installed = False
-
-
-def _die_of(signum: int) -> None:
-    """End this process as the signal would have, harnesses first.
-
-    Called WITH the registry lock held and never gives it back: nothing can
-    spawn between the kill loop and the end of the process, so no harness is
-    born after the list it was killed from.
-    """
-    for proc in list(_LIVE_HARNESSES):
-        _signal_group(proc, signal.SIGKILL)
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signum, signal.SIG_DFL)
-        os.kill(os.getpid(), signum)
-    # A pool thread cannot reset the handler; exit with the shell's code for it.
-    os._exit(128 + signum)
-
-
-@contextlib.contextmanager
-def _harness_registry():
-    """Hold the registry of live harnesses; settle a deferred signal before release.
-
-    A spawn happens INSIDE this, so that a harness is never alive and
-    unregistered at a moment the handler could act: either the handler gets
-    the lock (and sees every live harness, and keeps the lock to the end), or
-    it defers to the holder, who by then has registered the one it was
-    starting and dies still holding the lock.
-    """
-    with _LIVE_HARNESSES_LOCK:
-        try:
-            yield
-        finally:
-            if _termination_pending is not None:
-                _die_of(_termination_pending)
+_signal_hooks_installed = False
+_previous_handlers: dict[int, object] = {}
 
 
 def _reap_live_harnesses() -> None:
     """SIGKILL the process group of every harness still running."""
-    with _LIVE_HARNESSES_LOCK:
-        live = list(_LIVE_HARNESSES)
-    for proc in live:
+    # `tuple(set)` is one C call, so it cannot observe the set mid-resize even
+    # though the signal handler calls this without the lock.
+    for proc in tuple(_LIVE_HARNESSES):
         _signal_group(proc, signal.SIGKILL)
 
 
 def _on_signal(signum: int, frame: object) -> None:
-    """Take the harnesses down, then die of the signal as if unhandled."""
-    global _termination_pending
-    if not _LIVE_HARNESSES_LOCK.acquire(blocking=False):
-        # Mid-update -- perhaps by this very thread, with a child spawned and
-        # not yet registered. Whoever holds it finishes the job before release.
-        _termination_pending = signum
+    """Stop every harness, then let the signal do what it would have done.
+
+    For SIGINT that is Python's ``KeyboardInterrupt``: the run unwinds, so each
+    branch's ``finally`` still deletes its checkout and closes its transcript,
+    and a concurrent round's pool drains at once because the CLIs its threads
+    were reading are gone. For SIGTERM it is the default action, which never
+    ran ``finally`` blocks in the first place.
+    """
+    global _shutting_down
+    _shutting_down = True
+    _reap_live_harnesses()
+    previous = _previous_handlers.get(signum)
+    if callable(previous):
+        previous(signum, frame)
         return
-    _die_of(signum)  # lock kept: see there
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
 
 
 def forward_termination() -> None:
     """Arrange for this process's end to reach its harness sessions.
 
-    ``atexit`` covers a normal exit. SIGTERM -- how a CI runner cancels a job
-    -- skips ``atexit`` by default, and SIGINT would reach it only after the
-    branch pool had drained, so both get a handler, but only where none is
-    installed (an embedding application's own
-    handler is not this module's to replace) and only from the main thread,
-    the one place Python lets a handler be set.
+    ``atexit`` covers a normal exit. SIGTERM (how a CI runner cancels a job)
+    and SIGINT get :func:`_on_signal`, installed only over the dispositions a
+    plain process starts with -- an embedding application's own handler, or a
+    signal the parent chose to ignore, is not this module's to replace -- and
+    only from the main thread, the one place Python lets a handler be set.
 
     That last condition is why ``fuko review`` calls this itself before it
     starts any branch: a concurrent round enters :func:`_drive` on pool
-    threads, where the handler cannot be installed. :func:`_drive` calls it
-    too, for the exit hook and for callers that never went through the runner;
-    an off-main call does not use up the main thread's chance.
+    threads. :func:`_drive` calls it too, for the exit hook and for callers
+    that never went through the runner; an off-main call does not use up the
+    main thread's chance.
 
     A SIGKILL or an OOM kill cannot be forwarded by anyone; on a GitHub Actions
     runner the job's ``RUNNER_TRACKING_ID`` is what finds the orphan then,
     which is why every harness is started with it.
     """
-    global _exit_hook_registered, _sigterm_hook_installed
-    with _LIVE_HARNESSES_LOCK:
-        if not _exit_hook_registered:
-            _exit_hook_registered = True
-            atexit.register(_reap_live_harnesses)
-        if _sigterm_hook_installed:
-            return
-        if threading.current_thread() is not threading.main_thread():
-            return
-        _sigterm_hook_installed = True
+    global _exit_hook_registered, _signal_hooks_installed
+    if not _exit_hook_registered:
+        _exit_hook_registered = True
+        atexit.register(_reap_live_harnesses)
+    if _signal_hooks_installed or threading.current_thread() is not threading.main_thread():
+        return
+    _signal_hooks_installed = True
     try:
-        if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
-            signal.signal(signal.SIGTERM, _on_signal)
-        # SIGINT too. Python's own handler raises KeyboardInterrupt on the main
-        # thread, which in a concurrent round is waiting on a pool whose
-        # threads are each reading a harness that -- being in its own session
-        # -- never saw the Ctrl-C; the interrupt would then sit behind the
-        # pool's shutdown until every `tool_timeout` fired.
-        if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
-            signal.signal(signal.SIGINT, _on_signal)
+        for signum, plain in (
+            (signal.SIGTERM, signal.SIG_DFL),
+            (signal.SIGINT, signal.default_int_handler),
+        ):
+            current = signal.getsignal(signum)
+            if current is plain:
+                _previous_handlers[signum] = current
+                signal.signal(signum, _on_signal)
     except (ValueError, OSError):
         pass  # no signals here (an embedded interpreter); atexit still stands
 
@@ -1217,9 +1189,13 @@ def _drive(
     TIMEOUT_RETURNCODE exactly as the old ``subprocess.run(timeout=...)`` did.
     """
     forward_termination()
-    with _harness_registry():
-        proc = _spawn(cmd, cwd, env)
+    proc = _spawn(cmd, cwd, env)
+    with _LIVE_HARNESSES_LOCK:
         _LIVE_HARNESSES.add(proc)
+    if _shutting_down:
+        # The signal came while this child was being started: the handler's
+        # sweep may have run before the line above. Flag-after-add closes it.
+        _signal_group(proc, signal.SIGKILL)
     return _attend(proc, prompt, timeout, emit, transcript, fold)
 
 
@@ -1327,7 +1303,7 @@ def _attend(
         raise
     finally:
         timer.cancel()
-        with _harness_registry():
+        with _LIVE_HARNESSES_LOCK:
             _LIVE_HARNESSES.discard(proc)
         # Closed here rather than only by the caller: the feed is over the
         # moment the fold returns, on the kill path as much as the clean one.
@@ -1443,8 +1419,11 @@ def _antigravity_settings(env: dict[str, str]) -> str:
     approval and ended the run instead; plan for the permissive answer). A
     denied read comes back to the model as a tool error.
 
-    A path the rule grammar cannot carry is skipped and announced, never
-    rewritten into a rule for some other directory.
+    A path the rule grammar cannot carry is never rewritten into a rule for
+    some other directory -- and, unlike the Claude runtime, never skipped
+    either: this harness is started WITH a Google login under ``HOME``, so a
+    run that cannot deny that login (or any other store it was asked to) does
+    not start. :class:`HarnessNotAvailableError` carries the reason.
     """
     deny = list(ANTIGRAVITY_DENIED_ACTIONS)
     unusable = []
@@ -1455,10 +1434,18 @@ def _antigravity_settings(env: dict[str, str]) -> str:
         deny.append(f"read_file({path})")
     deny = list(dict.fromkeys(deny))
     if unusable:
-        print(
-            "fuko: antigravity read denylist does NOT cover these paths -- no "
-            f"rule can spell them: {', '.join(sorted(set(unusable)))}",
-            file=sys.stderr,
+        raise HarnessNotAvailableError(
+            "the Antigravity CLI's rule syntax cannot name these paths, so they "
+            f"would be readable by the reviewer: {', '.join(sorted(set(unusable)))}; "
+            "rename or relocate them"
+        )
+    home = (env.get("HOME") or "").rstrip("/")
+    if home and f"read_file({home}/.gemini)" not in deny:
+        # `_deny_candidates` drops a HOME it cannot anchor rules on (and says
+        # so); for this harness that means the token is unprotected.
+        raise HarnessNotAvailableError(
+            f"no deny rule could be built for the Google login under HOME={home!r}; "
+            "the Antigravity CLI is not started without one"
         )
     return json.dumps({"permissions": {"deny": deny}})
 

@@ -636,11 +636,28 @@ another harness, is permitted. The `codex-proxy` shape is therefore exactly
 what must not be built for Gemini. (The Gemini *API* — an AI Studio key,
 billed per token — is a different product and not what this preset reaches.)
 
-**Log in last.** Every agentic seat on the runner can read files outside its
-checkout, and it is this release that adds `~/.gemini` to the credential
-denylist of the Claude runtime. Move every repository whose reviews run on
-that runner (as that user) to this release *before* `agy login` puts a token
-there.
+**Who can read the login — decide this before `agy login`.** The denylist
+below governs reads made *through a fuko reviewer's file tool*. It is not a
+filesystem permission, so:
+
+- **Any other job running as the same Unix user reads the token freely.** A
+  CI job that runs pull-request code on the runner (tests, a build, a
+  dogfooded copy of fuko) is such a job. The clean arrangement is a runner
+  identity, or a VM, that executes nothing contributor-controlled outside the
+  review harness. Short of that, the login is only as private as the set of
+  people who can open a same-repository pull request.
+- **Log in last.** It is this release that adds `~/.gemini` to the Claude
+  runtime's denylist. Move every repository reviewed as that user to it
+  *before* a token exists there.
+- **One login per Unix user.** A seat denies the `~/.gemini` under its own
+  `HOME`, and that directory's real path. Runners that give each agent its
+  own `HOME` under one user should share one login by symlink — covered by
+  the real-path rule — rather than log in per home: a sibling home's separate
+  login is not on any seat's list unless `FUKO_EXTRA_DENY_DIRS` names it.
+- **No rule, no run.** If the denylist cannot spell a path it was asked to
+  cover (the CLI's rule grammar reserves `(`, `)`, `*`, `,` and quotes), or
+  cannot anchor a rule on `HOME` at all, the seat fails instead of starting
+  with that store readable.
 
 **Authentication** is the runner's own `agy login` session, a token file under
 `~/.gemini/antigravity-cli/`. There is no key and no `auth` choice: the entry
@@ -681,7 +698,9 @@ All of this was measured on agy 1.5.29:
 - **What that costs.** The CLI's own search tools (`grep_search`, `list_dir`,
   `find_by_name`) are not offered in headless mode, so without a shell the
   agent opens files by the paths it sees in the diff and in the files it
-  reads, and hands wider reading to subagents. On the one PR measured both
+  reads, and hands wider reading to subagents. Because it cannot go looking,
+  the prompt for this runtime ends with the full list of changed files, so a
+  file whose hunk a truncated diff dropped is still reachable. On the one PR measured both
   ways (mepro#5190, `gemini-4-neon-high`) the shell-less run took 12 minutes
   against 3.5 and used roughly 2.5× the tokens — and found a high-severity
   behavioural bug the shell-enabled run missed. One sample; budget
@@ -734,9 +753,13 @@ is whole.
 
 **Cancellation.** Each harness runs in its own session, so a signal to the
 runner's process group does not reach it. `fuko review` forwards its own end
-instead: harness process groups are killed at exit and on SIGTERM, and the
-CLI keeps `RUNNER_TRACKING_ID` so a GitHub Actions runner can reap what a
-SIGKILL leaves behind.
+instead. On SIGINT or SIGTERM it kills every harness process group and then
+lets the signal do what it always did: Ctrl-C still raises
+`KeyboardInterrupt`, so checkouts are deleted and transcripts closed on the
+way out, and SIGTERM still ends the process. Handlers are installed only
+over a plain process's defaults; a runner that hands fuko these signals
+already ignored keeps them ignored. The CLI keeps `RUNNER_TRACKING_ID` so a
+GitHub Actions runner can reap what a SIGKILL leaves behind.
 
 **Timeouts.** On `tool_timeout` the harness sends SIGTERM to the CLI alone,
 waits up to five seconds for its process group to empty, then SIGKILLs the

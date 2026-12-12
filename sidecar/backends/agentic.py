@@ -668,6 +668,35 @@ class _PendingReview:
     over_cap: int = 0
 
 
+#: Paths listed in :func:`_changed_files_manifest` before it says "and N more".
+_MANIFEST_LIMIT = 400
+
+
+def _changed_files_manifest(diff_files) -> str:
+    """Name every changed file for a runtime that cannot go looking for them.
+
+    The shared prompt tells the reviewer to use git and the checkout for what
+    a truncated diff left out. The Antigravity runtime has no shell and no
+    search tool, so a changed file whose hunk was cut and whose name appears
+    nowhere else would be undiscoverable -- and the review would still read as
+    complete. The fetcher parsed the full list before truncating; hand it over.
+    """
+    paths = sorted(diff_files or ())
+    if not paths:
+        return ""
+    shown = paths[:_MANIFEST_LIMIT]
+    lines = "\n".join(f"- {path}" for path in shown)
+    more = len(paths) - len(shown)
+    tail = f"\n- ... and {more} more not listed" if more else ""
+    return (
+        "\n\n## Changed files\n\n"
+        "You have no shell and no search tool in this session; read files by path. "
+        "These are ALL the files this pull request changes -- the diff above may "
+        "have been truncated, so open any listed here that it does not show:\n\n"
+        f"{lines}{tail}\n"
+    )
+
+
 class AgenticBackend:
     """Drive fuko's agentic reviewer (headless Claude Code) over a PR."""
 
@@ -1272,6 +1301,8 @@ class AgenticBackend:
                 knowledge=env.get(_ENV_KNOWLEDGE, ""),
                 prior_state=carried.text,
             )
+            if antigravity:
+                prompt += _changed_files_manifest(ctx.diff_files)
             # The Antigravity CLI loads hooks and rules from the checkout
             # itself; for that harness this strip is the boundary, not a
             # backstop (`ANTIGRAVITY_CONFIG_NAMES`).

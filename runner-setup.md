@@ -59,9 +59,13 @@ A Linux x64 host with:
   agy models       # the slugs an entry may name
   ```
 
-  Runners that give each agent its own `HOME` need the login in each, or one
-  `~/.gemini` shared by symlink (the CLI refreshes the token in place, so
-  copies drift).
+  Runners that give each agent its own `HOME` under one Unix user should
+  share ONE `~/.gemini` by symlink, not log in per home: a seat denies its
+  own login directory and that directory's real path, so a shared target is
+  covered and a sibling home's separate login is not. And the denylist only
+  binds fuko's reviewers — any other job running as that user (CI that runs
+  pull-request code, for one) reads the token like any file. Prefer a runner
+  identity that runs nothing but reviews.
 
   Pin the version: the harness disables the CLI's self-update per run, so it
   only changes when you reinstall. The isolation rests on behaviour measured

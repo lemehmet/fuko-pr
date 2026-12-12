@@ -190,14 +190,21 @@ def test_settings_deny_writes_network_mcp_and_the_credential_stores(tmp_path):
     assert [rule for rule in deny if rule.startswith("command(")] == ["command(*)"]
 
 
-def test_settings_skip_a_path_the_rule_grammar_cannot_carry(tmp_path, capsys):
+def test_a_path_the_rule_grammar_cannot_carry_stops_the_run(tmp_path):
+    # Skipping it would start the CLI with that store readable.
     odd = tmp_path / "odd (dir)"
     odd.mkdir()
-    payload = json.loads(
+    with pytest.raises(HarnessNotAvailableError, match="cannot name these paths"):
         _antigravity_settings({"HOME": str(tmp_path), "FUKO_EXTRA_DENY_DIRS": str(odd)})
-    )
-    assert not any("odd (dir)" in rule for rule in payload["permissions"]["deny"])
-    assert "does NOT cover" in capsys.readouterr().err
+
+
+def test_a_home_no_rule_can_anchor_on_stops_the_run(tmp_path):
+    # The CLI is started WITH the Google login under HOME; if HOME itself
+    # cannot be spelled, nothing protects the token, so nothing starts.
+    home = tmp_path / "ho(me"
+    home.mkdir()
+    with pytest.raises(HarnessNotAvailableError):
+        _antigravity_settings({"HOME": str(home)})
 
 
 # --- the run itself, against a stand-in binary --------------------------------
@@ -463,7 +470,7 @@ def _invoke(monkeypatch, harness_result: HarnessResult, leftover=()):
         raise AssertionError("the Claude Code runtime must not be touched")
 
     def fake_run(prompt, checkout, *, cwd, model, env, timeout, transcript=None):
-        seen.update(model=model, env=env, checkout=checkout, timeout=timeout)
+        seen.update(model=model, env=env, checkout=checkout, timeout=timeout, prompt=prompt)
         return harness_result
 
     monkeypatch.setattr(agentic_mod, "strip_agent_config", fake_strip)
@@ -485,6 +492,7 @@ def test_invoke_drives_agy_strips_its_config_and_leaks_no_claude_login(monkeypat
     assert result.returncode == 0
     assert seen["model"] == MODEL
     assert seen["strip"] == ANTIGRAVITY_CONFIG_NAMES
+    assert "## Changed files" in seen["prompt"] and "- src/app.py" in seen["prompt"]
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in seen["env"]
     assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in seen["env"]
 
@@ -631,7 +639,10 @@ def test_a_terminated_sidecar_takes_its_harness_down(tmp_path, sig):
             time.sleep(0.05)
         pid = int(pidfile.read_text())
         sidecar.send_signal(sig)
-        assert sidecar.wait(timeout=10) == -sig
+        code = sidecar.wait(timeout=10)
+        # SIGTERM keeps its default ending; SIGINT is handed back to Python,
+        # so the sidecar unwinds on KeyboardInterrupt (finally blocks run).
+        assert code == -sig if sig == 15 else code not in (0, None)
         deadline = time.monotonic() + 5
         while True:
             try:
@@ -657,64 +668,46 @@ def test_a_symlinked_login_directory_is_denied_at_both_paths(tmp_path):
     assert f"read_file({shared.resolve()})" in deny
 
 
-def test_a_sigterm_during_spawn_still_reaches_the_new_harness(tmp_path, monkeypatch):
+def test_a_signal_during_spawn_still_reaches_the_new_harness(tmp_path, monkeypatch):
     # The window between "the child exists" and "the child is registered": the
-    # handler cannot have the registry then, so it defers, and the spawner
-    # settles it on release -- with the new child in the registry.
+    # handler's sweep misses it, so the spawner reads the flag after adding.
     import signal
 
     binary = tmp_path / "agy"
     binary.write_text("#!/bin/sh\nexec sleep 60\n")
     binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
     real_spawn = harness._spawn
-    died = []
+    chained = []
 
     def spawn_then_signal(cmd, cwd, env):
         proc = real_spawn(cmd, cwd, env)
-        harness._on_signal(signal.SIGTERM, None)  # arrives mid-spawn
-        assert not died, "the handler must defer while the registry is held"
+        harness._on_signal(signal.SIGTERM, None)  # arrives before registration
         return proc
 
-    class _Died(Exception):
-        pass
-
-    def fake_die(signum):
-        died.append((signum, [p.pid for p in harness._LIVE_HARNESSES]))
-        for proc in list(harness._LIVE_HARNESSES):
-            harness._signal_group(proc, signal.SIGKILL)
-            proc.wait()
-        raise _Died
-
     monkeypatch.setattr(harness, "_spawn", spawn_then_signal)
-    monkeypatch.setattr(harness, "_die_of", fake_die)
+    monkeypatch.setitem(harness._previous_handlers, signal.SIGTERM, lambda *a: chained.append(a))
+    started = time.monotonic()
     try:
-        with pytest.raises(_Died):
-            harness._drive(
-                [str(binary)],
-                prompt="p",
-                cwd=tmp_path,
-                env={"PATH": "/usr/bin:/bin"},
-                timeout=30,
-                emit=lambda *a: None,
-            )
-        assert died and died[0][0] == signal.SIGTERM
-        assert len(died[0][1]) == 1, "the child spawned mid-signal was registered when reaped"
+        returncode, *_ = harness._drive(
+            [str(binary)],
+            prompt="p",
+            cwd=tmp_path,
+            env={"PATH": "/usr/bin:/bin"},
+            timeout=30,
+            emit=lambda *a: None,
+        )
     finally:
-        harness._termination_pending = None
-        harness._LIVE_HARNESSES.clear()
+        # Assigned, not monkeypatched: at teardown monkeypatch would restore
+        # the True the handler set, and later tests would kill their own child.
+        harness._shutting_down = False
+    assert chained, "the handler hands on to whatever the signal would have done"
+    assert returncode == -signal.SIGKILL
+    assert time.monotonic() - started < 10
 
 
-def test_the_handler_dies_holding_the_registry(monkeypatch):
-    # Released before the kill list is taken, a pool thread could spawn in the
-    # gap and be left behind. The lock is held from the check to the end.
-    import signal
-
-    held = []
-    monkeypatch.setattr(
-        harness, "_die_of", lambda signum: held.append(harness._LIVE_HARNESSES_LOCK.locked())
-    )
-    try:
-        harness._on_signal(signal.SIGTERM, None)
-        assert held == [True]
-    finally:
-        harness._LIVE_HARNESSES_LOCK.release()
+def test_changed_files_are_listed_for_a_runtime_that_cannot_search():
+    manifest = agentic_mod._changed_files_manifest(frozenset({"b.py", "a/x.py"}))
+    assert "- a/x.py\n- b.py" in manifest and "no shell" in manifest
+    many = agentic_mod._changed_files_manifest(frozenset(f"f{i}.py" for i in range(450)))
+    assert "and 50 more" in many
+    assert agentic_mod._changed_files_manifest(frozenset()) == ""
